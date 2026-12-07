@@ -24219,7 +24219,13 @@ function pay_sibil_hook_endpoint(): ?string
     pay_sibil_hook_sync();
     if(set_get('pay_sibilpay_hook_fingerprint','')===pay_sibil_hook_fingerprint()&&set_get('pay_sibilpay_hook_status','')==='polling_only')return '';
     $e=DB::one("SELECT remote_id FROM sibilpay_hook_endpoints WHERE scope=? AND state='ready' AND secret<>''",[pay_sibil_hook_fingerprint()]);
-    return isset($e['remote_id'])?(string)$e['remote_id']:null;
+    if(isset($e['remote_id']))return (string)$e['remote_id'];
+    /* HOOK-ABSENT-INVOICE-V1 — بدون آدرسِ عمومیِ HTTPS هم فاکتور باید ساخته شود.
+       نبودِ وبهوک فقط «سرعتِ اطلاع» را کم می‌کند، نه اعتبارِ پرداخت: مرجعِ مالی
+       همان استعلامِ احرازشدهٔ API است (pay_sibil_process → GET /invoices/{id}).
+       پیش‌تر اینجا null برمی‌گشت و ساختِ فاکتور با پیامِ «درگاه موقتاً در دسترس
+       نیست» رد می‌شد؛ یعنی پنلی که web_url نداشت هیچ فاکتوری نمی‌ساخت. */
+    return '';
 }
 /** Timestamped endpoint HMAC. Financial authority is still GET invoice + verify. */
 function pay_sibil_hook_receive(string $token,string $raw,string $signature,string $delivery,string $headerEvent): array
@@ -24266,7 +24272,7 @@ function pay_sibil_hook_status_text(): string
             'CONCURRENT_UPDATE'=>'⏳ در حال تلاش مجدد',
             default=>'⚠️ اتصال ناموفق؛ آدرس درگاه و API را بررسی کنید',
         },
-        'public_url_missing'=>'⚠️ آدرس HTTPS پنل ثبت نشده',
+        'public_url_missing'=>'⚠️ آدرس HTTPS پنل ثبت نشده؛ استعلام خودکار فعال است',
         default=>'⏳ در حال اتصال',
     };
 }

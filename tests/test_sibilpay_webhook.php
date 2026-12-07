@@ -116,4 +116,11 @@ $b['data']['order_id']='sp-'.str_repeat('f',32);$raw=json_encode($b);$sig='t='.$
 $fakeScope=hash('sha256','other-deployment');$otherToken=bin2hex(random_bytes(32));$otherSecret='whsec_'.bin2hex(random_bytes(24));
 DB::exec("INSERT INTO sibilpay_hook_endpoints(scope,profile,token,url,remote_id,secret,state) VALUES(?,?,?,?,?,?,'ready')",[$fakeScope,'different_api_key_profile',$otherToken,'https://other.example/hook','ep_other',$otherSecret]);
 $raw=json_encode(['event'=>'invoice.paid','data'=>['id'=>$ss['remote_id'],'order_id'=>$ss['order_ref'],'amount_rial'=>500000]]);$sig='t='.$t.',v1='.hash_hmac('sha256',$t.'.'.$raw,$otherSecret);$cross=pay_sibil_hook_receive($otherToken,$raw,$sig,'whd_crossdomain','invoice.paid');h(($cross['body']['error']??'')==='unknown_order','valid signature for another deployment cannot bind this invoice');
+
+/* HOOK-ABSENT-INVOICE-V1 — نبودِ آدرس عمومیِ HTTPS نباید ساختِ فاکتور را ببندد */
+set_put('web_url','');set_put('pay_sibilpay_hook_fingerprint','');reset_hook();pay_sibil_hook_sync();
+h(pay_sibil_hook_endpoint()==='','no public web_url falls back to polling-only instead of null');
+$noHook=pay_start(create_order(991777,'topup',43000),'sibilpay');
+h(!empty($noHook['ok'])&&str_starts_with((string)($noHook['url']??''),'https://pay.example.test:2053/pay/'),'invoice is created without a webhook endpoint');
+set_put('web_url','https://panel.example.test');reset_hook();pay_sibil_hook_sync();
 echo"$pass passed; $fail failed\n";exit($fail?1:0);
