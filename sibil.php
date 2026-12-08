@@ -2245,9 +2245,11 @@ function kb_ensure_back(?array $rows): ?array
     if ($menuCount >= 5) {
         return $rows;   // منوی اصلی صفحهٔ اول است و دکمهٔ «⚙️ پنل مدیریت» باید همان بماند
     }
-    /* بخش از روی صفحهٔ جاری تعیین می‌شود، نه از وجود یک دکمهٔ «ad:» در
-       صفحه — همین باعث می‌شد بازگشت از صفحهٔ خرید به پنل مدیریت بپرد. */
-    $scope = $GLOBALS['panel_nav_scope'] ?? ($isAdmin ? 'ad' : 'user');
+    /* بخش از روی دکمه‌های همین صفحه تعیین می‌شود؛ دکمهٔ «⚙️ پنل مدیریت»
+       (ad:home) در صفحهٔ کاربران نادیده گرفته می‌شود تا بازگشت از صفحهٔ
+       خرید به پنل مدیریت نپرد و بازگشتِ صفحهٔ مدیریت هم داخل بخش کاربر
+       نیفتد. */
+    $scope = kb_page_scope($rows);
     $backData = $scope === 'ad' ? 'nav:back:ad' : 'nav:back';
 
     /* هر دکمه‌ای که به «خانه» می‌رفت، حالا فقط یک قدم عقب می‌رود */
@@ -2272,6 +2274,35 @@ function kb_ensure_back(?array $rows): ?array
 
 
 /**
+ * بخشِ یک صفحه (کاربر یا پنل مدیریت) از روی دکمه‌های خودش.
+ *
+ * اشکال قبلی: بخش از متغیر سراسریِ آخرین کال‌بک خوانده می‌شد؛ اگر آخرین
+ * کال‌بک کاربر مربوط به بخش دیگری بود، دکمهٔ «بازگشت» صفحهٔ مدیریت به
+ * پشتهٔ کاربر وصل می‌شد و کاربر از کارت یک کاربر، داخل «بخش پرداخت»
+ * می‌افتاد. تنها دکمهٔ «⚙️ پنل مدیریت» (ad:home) در صفحهٔ کاربران حساب
+ * نمی‌شود؛ هر دکمهٔ ad: دیگری یعنی صفحه، صفحهٔ مدیریت است.
+ */
+function kb_page_scope(array $rows): string
+{
+    foreach ($rows as $row) {
+        if (!is_array($row)) {
+            continue;
+        }
+        foreach ($row as $button) {
+            if (!is_array($button)) {
+                continue;
+            }
+            $data = (string) ($button['callback_data'] ?? '');
+            if (str_starts_with($data, 'ad:') && $data !== 'ad:home') {
+                return 'ad';
+            }
+        }
+    }
+    $scope = (string) ($GLOBALS['panel_nav_scope'] ?? '');
+    return $scope === 'ad' ? 'ad' : 'user';
+}
+
+/**
  * استانداردسازی همهٔ دکمه‌های بازگشت در سرتاسر ربات.
  * قانون: متن دکمه فقط «🔙 بازگشت» است و کارش رفتن به یک قدم قبل
  * (پشتهٔ ناوبری) — نه پرش به یک بخش نامربوط.
@@ -2284,7 +2315,12 @@ function kb_back_normalize(array $button): array
         return $button;
     }
     $data = (string) ($button['callback_data'] ?? '');
-    $scope = (string) ($GLOBALS['panel_nav_scope'] ?? '');
+    /* بخش همان بخشِ صفحه‌ای است که این دکمه روی آن نشسته (kb_clean آن را
+       یک بار برای کل صفحه حساب می‌کند) */
+    $scope = (string) ($GLOBALS['kb_clean_scope'] ?? '');
+    if ($scope === '') {
+        $scope = (string) ($GLOBALS['panel_nav_scope'] ?? '');
+    }
     if ($scope === '') {
         $scope = str_starts_with($data, 'ad:') ? 'ad' : 'user';
     }
@@ -2320,6 +2356,8 @@ function kb_clean(?array $rows): ?array
     }
     $seen = [];
     $out = [];
+    /* بخش صفحه یک بار برای همهٔ دکمه‌های همین صفحه حساب می‌شود */
+    $GLOBALS['kb_clean_scope'] = kb_page_scope($rows);
     foreach ($rows as $row) {
         $cleanRow = [];
         foreach ($row as $button) {
@@ -3311,6 +3349,116 @@ function slots_available(int $tgId): int
 
 /* 8) PasarGuard API client */
 
+/*
+ * سلامتِ لینک هر پنل پاسارگارد.
+ *
+ * اگر یک پنل از دسترس خارج شود، هر درخواست تا پایان مهلت شبکه منتظر می‌ماند
+ * و چون متر و گردانندهٔ دستگاه‌ها پنل‌ها را پشت سر هم می‌خوانند، ربات دقیقه‌ها
+ * قفل می‌شد. این‌جا نتیجهٔ هر تماس ذخیره می‌شود: پنلی که تازه خطا داده تا
+ * پایان دورهٔ خنک‌شدن (پیش‌فرض ۱۲۰ ثانیه) بدون تماس شبکه «در دسترس نیست»
+ * شمرده می‌شود؛ بنابراین حلقه سریع رد می‌شود و به کاربر هم چیزی نمی‌چسبد.
+ * به‌محض اینکه یک تماس موفق شود، همان پنل بلافاصله از این فهرست بیرون می‌آید
+ * و متر، ساعت‌های عقب‌افتاده را همان‌جا و فقط یک بار حساب می‌کند.
+ */
+function panel_link_health_file(): string
+{
+    return panel_home() . '/panel_link_health.json';
+}
+
+function panel_link_health_all(): array
+{
+    if (isset($GLOBALS['panel_link_health_cache'])
+        && is_array($GLOBALS['panel_link_health_cache'])) {
+        return $GLOBALS['panel_link_health_cache'];
+    }
+    $cache = [];
+    $GLOBALS['panel_link_health_cache'] = [];
+    $file = panel_link_health_file();
+    if (!is_file($file)) {
+        return $cache;
+    }
+    $raw = @file_get_contents($file);
+    $data = is_string($raw) ? json_decode($raw, true) : null;
+    if (!is_array($data)) {
+        return $cache;
+    }
+    foreach ($data as $key => $row) {
+        if (is_array($row)) {
+            $cache[(string) $key] = $row;
+        }
+    }
+    $GLOBALS['panel_link_health_cache'] = $cache;
+    return $cache;
+}
+
+function panel_link_health_key(array $panelRow): string
+{
+    $id = (int) ($panelRow['id'] ?? 0);
+    $url = normalize_panel_url((string) ($panelRow['url'] ?? ''));
+    return $id . '|' . $url;
+}
+
+function panel_link_cooldown_seconds(): int
+{
+    return max(30, min(900, set_int('panel_link_cooldown', 120)));
+}
+
+/** آیا این پنل همین حالا «قطع» است و تماس شبکه‌اش باید رد شود؟ */
+function panel_link_offline(array $panelRow, ?int $at = null): bool
+{
+    if ((int) ($panelRow['id'] ?? 0) <= 0) {
+        return false;
+    }
+    $state = panel_link_health_all()[panel_link_health_key($panelRow)] ?? null;
+    if (!is_array($state) || empty($state['fail']) || !empty($state['ok'])) {
+        return false;
+    }
+    $now = $at ?? now_ts();
+    return ($now - (int) $state['fail']) < panel_link_cooldown_seconds();
+}
+
+function panel_link_health_write(array $state): void
+{
+    @file_put_contents(panel_link_health_file(),
+        json_encode($state, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
+}
+
+/** ثبت نتیجهٔ یک تماس با پنل */
+function panel_link_note(array $panelRow, bool $ok, string $why = ''): void
+{
+    $id = (int) ($panelRow['id'] ?? 0);
+    if ($id <= 0) {
+        return;
+    }
+    $key = panel_link_health_key($panelRow);
+    $all = panel_link_health_all();
+    $prev = is_array($all[$key] ?? null) ? $all[$key] : [];
+    $wasOffline = !empty($prev['fail']) && empty($prev['ok']);
+    $now = now_ts();
+    if ($ok) {
+        $all[$key] = ['ok' => $now, 'fail' => 0, 'why' => ''];
+        if ($wasOffline) {
+            log_line('info', 'panel link restored', ['panel' => $id,
+                'offline_for' => $now - (int) $prev['fail']]);
+        }
+    } else {
+        $all[$key] = ['ok' => 0, 'fail' => $now,
+                      'why' => mb_substr($why, 0, 200)];
+        if (!$wasOffline || ($now - (int) $prev['fail']) >= 600) {
+            log_line('warning', 'panel link offline', ['panel' => $id, 'why' => $all[$key]['why']]);
+        }
+    }
+    /* ردیف‌های قدیمی‌تر از یک روز نگه داشته نمی‌شوند */
+    foreach ($all as $k => $row) {
+        if ($now - max((int) ($row['fail'] ?? 0), (int) ($row['ok'] ?? 0)) > 86400) {
+            unset($all[$k]);
+        }
+    }
+    panel_link_health_write($all);
+    $GLOBALS['panel_link_health_cache'] = $all;
+}
+
+
 final class PanelError extends RuntimeException
 {
     public function __construct(string $message, public int $status = 0)
@@ -3422,18 +3570,26 @@ final class PgPanel
         $base = normalize_panel_url((string) $this->row['url']);
         $url = $base . $path . ($query ? '?' . http_build_query($query) : '');
         $this->login();
+        /* پنلی که همین حالا خطای اتصال داده، تا پایان دورهٔ خنک‌شدن تماس نمی‌گیرد
+           (نه ربات قفل می‌شود، نه مهلت شبکه چند بار سوخته می‌شود). */
+        if (panel_link_offline($this->row)) {
+            throw new PanelError('connection failed: panel link is offline (retry later)');
+        }
         $headers = ['Accept: application/json', 'X-Api-Key: ' . $this->apiKey];
         $body = null;
         if ($json !== null) {
             $headers[] = 'Content-Type: application/json';
             $body = json_encode($json, JSON_UNESCAPED_UNICODE);
         }
-        [$payload, $error, $status] = http_request($method, $url, $headers, $body, true,
-            isset($GLOBALS['wallet_status_timeout']) ? (int)$GLOBALS['wallet_status_timeout']
-                : max(5, min(120, set_int('panel_test_timeout', 20))));
+        $timeout = isset($GLOBALS['wallet_status_timeout']) ? (int) $GLOBALS['wallet_status_timeout']
+            : max(5, min(120, set_int('panel_test_timeout', 20)));
+        [$payload, $error, $status] = http_request($method, $url, $headers, $body, true, $timeout);
         if ($payload === null) {
+            panel_link_note($this->row, false, (string) $error);
             throw new PanelError('connection failed: ' . $error);
         }
+        /* پاسخ HTTP دریافت شد؛ لینک پنل سالم است (حتی اگر خود درخواست ۴xx باشد) */
+        panel_link_note($this->row, true);
         $decoded = json_decode((string) $payload, true);
         if ($status >= 400) {
             $detail = panel_error_detail($decoded, (string) $payload);
@@ -3452,6 +3608,13 @@ final class PgPanel
     }
 
     public function me(): array
+    {
+        $this->login();
+        return $this->request('GET', '/api/admin');
+    }
+
+    /** آمار حسابِ خودِ کلید API — فقط برای داشبورد خود پنل، نه مصرف کاربر فروخته‌شده */
+    public function own_admin_info(): array
     {
         $this->login();
         return $this->request('GET', '/api/admin');
@@ -3539,18 +3702,30 @@ final class PgPanel
      * PasarGuard این اطلاعات را در فهرست ادمین‌ها برمی‌گرداند:
      * GET /api/admins?username=<u>  → { admins: [AdminDetails], ... }
      */
+    /**
+     * اطلاعات یک ادمینِ فروخته‌شده از خود پنل.
+     *
+     * ⚠️ درس گرفته‌شده (خطای «۱۴۲ گیگ»): این تابع قبلاً اگر نام کاربری خالی
+     * بود، /api/admin را می‌خواند که اطلاعاتِ ادمینِ روتِ همان کلید API است
+     * و مصرف کل پنل را برمی‌گرداند؛ نتیجه اینکه مصرف کل پنل به حساب یک
+     * کاربر فروخته‌شده گذاشته می‌شد. همچنین اگر جست‌وجو نتیجه نمی‌داد،
+     * اولین ردیف فهرست (ادمین دیگر) برگردانده می‌شد.
+     *
+     * حالا فقط و فقط ردیفی برمی‌گردد که نام کاربری‌اش دقیقاً همان باشد؛
+     * در غیر این صورت خطا می‌دهد و هیچ مصرفی جعل نمی‌شود.
+     */
     public function admin_info(string $username): array
     {
         $this->login();
         $username = trim($username);
         if ($username === '') {
-            return $this->request('GET', '/api/admin');
+            throw new PanelError('admin username is empty; refusing to read panel-wide stats');
         }
         $data = $this->request('GET', '/api/admins', null, [
             'username' => $username,
-            'limit'    => 1,
+            'limit'    => 50,
         ]);
-        $admins = $data['admins'] ?? [];
+        $admins = $data['admins'] ?? ($data['users'] ?? []);
         if (is_array($admins)) {
             foreach ($admins as $row) {
                 if (is_array($row)
@@ -3558,11 +3733,61 @@ final class PgPanel
                     return $row;
                 }
             }
-            if (isset($admins[0]) && is_array($admins[0])) {
-                return $admins[0];
+        }
+        /* بعضی نسخه‌ها مسیر تک‌ادمین را مستقیم می‌دهند */
+        try {
+            $one = $this->request('GET', '/api/admin/by-username/' . rawurlencode($username));
+            if (is_array($one) && mb_strtolower((string) ($one['username'] ?? '')) === mb_strtolower($username)) {
+                return $one;
+            }
+        } catch (Throwable $ex) {
+            if ($ex instanceof PanelError && $ex->status === 0) {
+                throw $ex;   // خطای اتصال؛ نتیجهٔ «ادمین پیدا نشد» جعل نمی‌شود
             }
         }
-        return $data;
+        throw new PanelError('admin not found: ' . $username);
+    }
+
+    /**
+     * پیدا کردن نام کاربری یک ادمین با شناسهٔ عددی‌اش.
+     * فقط برای ردیف‌های قدیمی که نام کاربری پنلشان خالی مانده استفاده
+     * می‌شود تا مصرفشان از قلم نیفتد؛ تطبیق هم دقیقاً بر اساس همان id است.
+     */
+    public function admin_username_by_id(int $adminId): string
+    {
+        $this->login();
+        if ($adminId <= 0) {
+            throw new PanelError('admin id is invalid');
+        }
+        if (isset($GLOBALS['pg_admin_name_cache'][$adminId])) {
+            return (string) $GLOBALS['pg_admin_name_cache'][$adminId];
+        }
+        $offset = 0;
+        for ($page = 0; $page < 10; $page++) {
+            $data = $this->request('GET', '/api/admins', null, [
+                'limit'  => 1000,
+                'offset' => $offset,
+            ]);
+            $rows = $data['admins'] ?? [];
+            if (!is_array($rows) || $rows === []) {
+                break;
+            }
+            foreach ($rows as $row) {
+                if (is_array($row) && (int) ($row['id'] ?? 0) === $adminId) {
+                    $username = trim((string) ($row['username'] ?? ''));
+                    if ($username === '') {
+                        break;
+                    }
+                    $GLOBALS['pg_admin_name_cache'][$adminId] = $username;
+                    return $username;
+                }
+            }
+            if (count($rows) < 1000) {
+                break;
+            }
+            $offset += count($rows);
+        }
+        throw new PanelError('admin id ' . $adminId . ' not found on panel');
     }
 
     public function delete_admin(int $id): void
@@ -3668,10 +3893,19 @@ final class PgPanel
             ['status' => $state]);
     }
 
-    /** مصرف/سقف ادمین از خود پنل */
+    /** مصرف/سقف ادمین فروخته‌شده از خود پنل (هرگز مصرف کل پنل) */
     public function usage(int $adminId, string $username = ''): array
     {
-        return $this->admin_info($username);
+        $username = trim($username);
+        if ($username === '') {
+            throw new PanelError('sold panel username is empty; usage cannot be measured');
+        }
+        $info = $this->admin_info($username);
+        $got = mb_strtolower(trim((string) ($info['username'] ?? '')));
+        if ($got !== mb_strtolower($username)) {
+            throw new PanelError('usage response belongs to another admin');
+        }
+        return $info;
     }
 
     /** کاربران یک ادمین (برای شمارش دستگاه‌ها و بررسی تخلف) */
@@ -5942,16 +6176,21 @@ function panel_live_info(array $panel, bool $withDevices = true): array
     }
     try {
         $client = new PgPanel($pgRow);
-        $info = $client->admin_info((string) $panel['panel_username']);
+        /* مصرف فقط از ادمینِ همین پنل خوانده می‌شود (نه آمار کل پنل) */
+        $info = panel_usage_bytes($pgRow, (int) ($panel['panel_admin_id'] ?? 0),
+            (string) $panel['panel_username']);
+        if ($info === null) {
+            throw new PanelError('خواندن مصرف از پنل ممکن نشد');
+        }
     } catch (Throwable $ex) {
         $out['error'] = mb_substr($ex->getMessage(), 0, 160);
         return $out;
     }
     $out['ok'] = true;
-    $out['used'] = (int) ($info['used_traffic'] ?? 0);
-    $out['limit'] = (int) ($info['data_limit'] ?? 0);
-    $out['users'] = (int) ($info['total_users'] ?? 0);
-    $out['status'] = (string) ($info['status'] ?? '');
+    $out['used'] = (int) $info['used'];
+    $out['limit'] = (int) $info['limit'];
+    $out['users'] = (int) $info['users'];
+    $out['status'] = (string) $info['status'];
     if ($withDevices && set_bool('device_guard_on', true)) {
         try {
             $users = $client->users_of((string) $panel['panel_username'], 200);
@@ -7199,7 +7438,18 @@ function pg_panel_dashboard_data(array $panel): array
             'mem_total' => 0, 'mem_used' => 0, 'devices' => 0, 'error' => ''];
     try {
         $client = new PgPanel($panel);
-        $info = $client->admin_info((string) ($panel['username'] ?? ''));
+        /* داشبورد خودِ پنل: آمار همان حساب کلید API ملاک است. برای ادمینی که
+           نام کاربری‌اش ثبت نشده یا در فهرست پیدا نشد، آمار کل پنل درست‌ترین
+           جواب است؛ مصرف کاربران فروخته‌شده هرگز از این مسیر خوانده نمی‌شود. */
+        $ownAdmin = trim((string) ($panel['username'] ?? ''));
+        try {
+            $info = $ownAdmin !== '' ? $client->admin_info($ownAdmin) : $client->own_admin_info();
+        } catch (Throwable $ex) {
+            if ($ex instanceof PanelError && $ex->status === 0) {
+                throw $ex;   // خطای اتصال واقعی
+            }
+            $info = $client->own_admin_info();
+        }
         $sys = $client->system_info();
         $out['online'] = true;
         $out['users'] = (int) ($info['total_users'] ?? ($sys['total_user'] ?? 0));
@@ -15547,6 +15797,20 @@ function handle_callback_inner(array $cb): void
         $scope = str_ends_with($data, ':ad') ? 'ad' : 'user';
         $prev = nav_back($uid, $scope);
         if ($prev === '') {
+            /* پشتهٔ همین بخش خالی است: به خانهٔ همان بخش برمی‌گردیم، نه به
+               خانهٔ بخش دیگر (بازگشت از پنل مدیریت نباید کاربر را به
+               صفحهٔ خرید/پرداخت ببرد). */
+            if ($scope === 'ad') {
+                $GLOBALS['panel_nav_skip'] = true;
+                try {
+                    handle_callback_inner(['id' => $cbId, 'from' => $cb['from'] ?? ['id' => $uid],
+                        'message' => $cb['message'] ?? ['message_id' => $messageId,
+                            'chat' => ['id' => $chatId, 'type' => 'private']], 'data' => 'ad:home']);
+                } finally {
+                    $GLOBALS['panel_nav_skip'] = false;
+                }
+                return;
+            }
             show_home($chatId, $messageId, $uid);
             return;
         }
@@ -18390,29 +18654,121 @@ function handle_update(array $update): void
 
 /* 18) Usage meter — اجارهٔ ساعتی + مصرف هر گیگ */
 
-/** خواندن مصرف یک ادمین از پنل (بایت مصرف‌شده) */
+/**
+ * مصرف یک پنلِ فروخته‌شده = مصرف ادمینِ همان پنل در پاسارگارد.
+ *
+ * قواعد این تابع (تجربهٔ خطای «۱۴۲ گیگ»):
+ *  ۱) فقط با نام کاربری همان پنل خوانده می‌شود؛ اگر نام کاربری خالی باشد هیچ
+ *     عددی برنمی‌گردد (قبلاً مصرف کل پنل روی حساب یک کاربر می‌افتاد).
+ *  ۲) اگر «used_traffic» ادمین در پاسخ نبود، مصرف از جمع کاربران همان ادمین
+ *     حساب می‌شود تا با هر تعداد کاربر، مصرف ثبت شود و صفر جا نماند.
+ *  ۳) اگر عدد ادمین و جمع کاربرانش خیلی فاصله داشته باشند، فقط لاگ می‌شود
+ *     (مصرف حذف نمی‌شود) تا معلوم باشد کدام پنل عددِ عجیب می‌دهد.
+ *  ۴) پنلی که لینکش قطع است بدون تماس شبکه رد می‌شود؛ ساعت‌های عقب‌افتاده در
+ *     اولین تماس موفق و فقط یک بار حساب می‌شوند.
+ */
 function panel_usage_bytes(array $panelRow, int $adminId, string $username = ''): ?array
 {
-    if ($adminId <= 0 && trim($username) === '') {
+    $username = trim($username);
+    if ($adminId <= 0 && $username === '') {
         return null;
+    }
+    if ($username === '') {
+        /* ردیف قدیمی بدون نام کاربری پنل: نام ادمین از خود پنل و دقیقاً با
+           همان شناسه پیدا می‌شود تا مصرفش از قلم نیفتد (هرگز آمار کل پنل). */
+        try {
+            $resolver = new PgPanel($panelRow);
+            $username = $resolver->admin_username_by_id($adminId);
+            log_line('info', 'sold panel username repaired from panel',
+                ['pg_panel' => (int) ($panelRow['id'] ?? 0), 'admin_id' => $adminId]);
+        } catch (Throwable $ex) {
+            log_line('warning', 'usage skipped: sold panel has no admin username',
+                ['pg_panel' => (int) ($panelRow['id'] ?? 0), 'admin_id' => $adminId,
+                 'why' => $ex->getMessage()]);
+            return null;
+        }
+    }
+    if (panel_link_offline($panelRow)) {
+        return null;   // لینک پنل قطع است؛ تلاش بعدی بعد از دورهٔ خنک‌شدن
     }
     try {
         $client = new PgPanel($panelRow);
         $data = $client->usage($adminId, $username);
     } catch (Throwable $ex) {
-        log_line('warning', 'usage fetch failed: ' . $ex->getMessage());
+        log_line('warning', 'usage fetch failed: ' . $ex->getMessage(),
+            ['pg_panel' => (int) ($panelRow['id'] ?? 0), 'username' => $username]);
         return null;
     }
     $used = $data['used_traffic'] ?? null;
+    $users = (int) ($data['total_users'] ?? 0);
     if ($used === null) {
-        return null;
+        $sum = panel_users_traffic_sum($client, $username);
+        if ($sum === null) {
+            log_line('warning', 'usage missing in panel response',
+                ['pg_panel' => (int) ($panelRow['id'] ?? 0), 'username' => $username]);
+            return null;
+        }
+        if ($users <= 0) {
+            $users = $sum['users'];
+        }
+        $used = $sum['bytes'];
+    } else {
+        $used = (int) $used;
+        /* فقط برای شفافیت؛ عدد پنل حذف نمی‌شود */
+        if (($data['total_users'] ?? null) !== null) {
+            $sum = panel_users_traffic_sum($client, $username, true);
+            if ($sum !== null && $sum['users'] > 0
+                && abs($sum['bytes'] - $used) > 5 * USAGE_BILL_BYTES) {
+                log_line('warning', 'usage mismatch between admin and users',
+                    ['pg_panel' => (int) ($panelRow['id'] ?? 0), 'username' => $username,
+                     'admin_used' => $used, 'users_sum' => $sum['bytes'],
+                     'users' => $sum['users']]);
+            }
+        }
     }
     return [
         'used'   => (int) $used,
         'limit'  => (int) ($data['data_limit'] ?? 0),
         'status' => (string) ($data['status'] ?? ''),
-        'users'  => (int) ($data['total_users'] ?? 0),
+        'users'  => $users,
     ];
+}
+
+/**
+ * جمع مصرف همهٔ کاربران یک ادمین (صفحه‌به‌صفحه، با هر تعداد کاربر).
+ * خروجی null یعنی فهرست قابل اعتماد خوانده نشد.
+ */
+function panel_users_traffic_sum(PgPanel $client, string $username, bool $bestEffort = false): ?array
+{
+    try {
+        $rows = $client->users_of_all($username);
+    } catch (Throwable $ex) {
+        if ($bestEffort) {
+            return null;
+        }
+        log_line('warning', 'users list failed for usage sum: ' . $ex->getMessage(),
+            ['username' => $username]);
+        try {
+            $rows = $client->users_of($username, 1000);
+        } catch (Throwable $ex2) {
+            log_line('warning', 'users page failed for usage sum: ' . $ex2->getMessage(),
+                ['username' => $username]);
+            return null;
+        }
+    }
+    $bytes = 0;
+    $seen = 0;
+    foreach ($rows as $row) {
+        if (!is_array($row) || !array_key_exists('used_traffic', $row)) {
+            continue;
+        }
+        $bytes += max(0, (int) $row['used_traffic']);
+        $seen++;
+    }
+    if ($seen === 0 && $rows !== []) {
+        return null;   // فهرست آمده ولی مصرف نداشته؛ نتیجهٔ صفر جعل نمی‌شود
+    }
+    return ['bytes' => $bytes, 'users' => max($seen, count($rows))];
 }
 
 /**
@@ -23079,7 +23435,35 @@ function pay_nowpay_webhook(array $body, string $_rawBody, string $_signature): 
             'text' => (string) ($result['state'] ?? 'waiting')];
 }
 
-/* Plisio ───────────────────────────────────────────────────────────────── */
+/* Plisio ───────────────────────────────────────────────────────────────── *
+ * بازنویسی کامل مطابق مستندات رسمی Plisio (api.plisio.net/api/v1):
+ *   GET  /invoices/new?api_key=…&source_currency=…&source_amount=…
+ *   GET  /operations/{txn_id}?api_key=…          ← وضعیت همان فاکتور
+ *   کال‌بک: POST با فیلد verify_hash
+ *          فرم/PHP : HMAC-SHA1 روی PHP serialize(ksort(fields)) با کلید مخفی
+ *          JSON    : HMAC-SHA1 روی همان JSON دریافتی، بدون فیلد verify_hash
+ * کلید مخفی همان Secret key است؛ مبلغ فاکتور همیشه از تومان به دلار تبدیل
+ * شده و با source_currency/source_amount فرستاده می‌شود.
+ */
+
+/** آدرس پایهٔ API پلیسیو (قابل تغییر توسط ادمین) */
+function plisio_api_base(): string
+{
+    $base = gw_endpoint('plisio', gw_endpoint_default('plisio'));
+    return $base !== '' ? $base : 'https://api.plisio.net';
+}
+
+/** مبلغ دلاریِ این پرداخت، با دو رقم اعشار و بدون جداکنندهٔ هزارگان */
+function plisio_source_amount(array $payment): float
+{
+    $meta = pay_meta($payment);
+    $amount = (float) ($meta['fiat_amount'] ?? 0);
+    if ($amount <= 0) {
+        $order = (int) ($payment['amount'] ?? 0);
+        $amount = gw_fiat_amount('plisio', $order);
+    }
+    return $amount > 0 ? round($amount, 2) : 0.0;
+}
 
 function pay_plisio_create(array $payment, array $order): array
 {
@@ -23087,33 +23471,56 @@ function pay_plisio_create(array $payment, array $order): array
     if ($key === '') {
         return ['ok' => false, 'url' => '', 'text' => 'کلید Plisio ثبت نشده است.'];
     }
-    $meta = pay_meta($payment);
-    $amount = (float) ($meta['fiat_amount'] ?? 0);
+    $amount = plisio_source_amount($payment);
     if ($amount <= 0) {
-        return ['ok' => false, 'url' => '', 'text' => 'نرخ تبدیل Plisio تنظیم نشده است.'];
+        return ['ok' => false, 'url' => '',
+                'text' => 'مبلغ فاکتور Plisio صفر است؛ نرخ تبدیل دلار را بررسی کنید.'];
     }
-    $query = http_build_query([
+    $meta = pay_meta($payment);
+    $currency = strtoupper(trim((string) ($meta['fiat_currency'] ?? 'USD')));
+    if ($currency === '' || $currency === 'IRR' || $currency === 'IRT' || $currency === 'TOMAN') {
+        $currency = 'USD';
+    }
+    /* callback باید json=true داشته باشد تا امضای HMAC روی JSON بررسی شود */
+    $callback = pay_callback_url('plisio');
+    if ($callback !== '') {
+        $callback .= (str_contains($callback, '?') ? '&' : '?') . 'json=true';
+    }
+    $expire = max(1, set_int('pay_expire_minutes', 30));
+    $query = [
         'api_key'         => $key,
-        'source_currency' => strtoupper((string) ($meta['fiat_currency'] ?? 'USD')),
-        'source_amount'   => $amount,
+        'source_currency' => $currency,
+        'source_amount'   => number_format($amount, 2, '.', ''),
         'order_number'    => (string) $order['ref'],
-        'order_name'      => 'Order ' . $order['ref'],
-        'language'        => 'fa',
-        'callback_url'    => pay_callback_url('plisio') . '?json=true',
-        'success_callback_url' => web_base() . '/pay/plisio?return=1',
-        'fail_callback_url'    => web_base() . '/pay/plisio?fail=1',
-        'expire_min'      => max(1, set_int('pay_expire_minutes', 30)),
-        'plugin'          => 'panel-service',
+        'order_name'      => mb_substr('Order ' . (string) $order['ref'], 0, 100),
+        'description'     => mb_substr('Order ' . (string) $order['ref'], 0, 200),
+        /* زبان: پلیسیو فقط en_US را پشتیبانی می‌کند */
+        'language'        => 'en_US',
+        'expire_min'      => $expire,
+        /* تلاش دوبارهٔ پرداخت همان سفارش، خطای «order_number تکراری» نمی‌دهد */
+        'return_existing' => 'true',
+        'plugin'          => 'sibil-panel',
         'version'         => PANEL_VERSION,
-    ]);
-    $res = pay_json_get(gw_endpoint('plisio', gw_endpoint_default('plisio'))
-        . '/api/v1/invoices/new?' . $query);
-    $url = (string) ($res['data']['invoice_url'] ?? '');
-    $txnId = (string) ($res['data']['txn_id'] ?? '');
-    if (strtolower((string) ($res['status'] ?? '')) !== 'success' || $url === '' || $txnId === '') {
+    ];
+    if ($callback !== '') {
+        $query['callback_url'] = $callback;
+    }
+    $query['success_callback_url'] = web_base() . '/pay/plisio?return=1';
+    $query['fail_callback_url']    = web_base() . '/pay/plisio?fail=1';
+
+    $res = pay_json_get(plisio_api_base() . '/api/v1/invoices/new?' . http_build_query($query));
+    $data = is_array($res['data'] ?? null) ? $res['data'] : [];
+    $status = strtolower(trim((string) ($res['status'] ?? '')));
+    $url = trim((string) ($data['invoice_url'] ?? ''));
+    $txnId = trim((string) ($data['txn_id'] ?? ''));
+    /* در حالت وایت‌لیبل، پاسخ فقط txn_id و invoice_url دارد و status ندارد */
+    if ($url === '' || $txnId === '' || ($status !== '' && $status !== 'success')) {
         $reason = plisio_error($res);
         return ['ok' => false, 'url' => '', 'text' => 'Plisio: ' . $reason,
             'report_reason' => $reason, 'report_status' => (int) ($res['_status'] ?? 0)];
+    }
+    if (!str_starts_with($url, 'https://')) {
+        $url = 'https://' . ltrim($url, '/');
     }
     pay_set_authority((int) $payment['id'], $txnId, $res);
     return ['ok' => true, 'url' => $url, 'text' => 'Plisio'];
@@ -23123,16 +23530,23 @@ function plisio_error(array $res): string
 {
     $message = $res['data']['message'] ?? ($res['message'] ?? '');
     if (is_array($message)) {
-        $message = implode(' · ', array_map('strval', $message));
+        $message = implode(' · ', array_map(static fn ($v): string => is_scalar($v)
+            ? (string) $v : (string) json_encode($v, JSON_UNESCAPED_UNICODE), $message));
     }
     $message = trim((string) $message);
     if ($message === '') {
+        if (!empty($res['_error'])) {
+            return 'ارتباط با Plisio برقرار نشد (' . mb_substr((string) $res['_error'], 0, 80) . ')';
+        }
         $message = pay_error_text($res, 'خطای نامشخص از Plisio');
     }
     $map = [
-        'api key' => 'کلید API پذیرفته نشد.',
-        'min sum' => 'مبلغ از حداقل مجاز این درگاه کمتر است.',
-        'currency' => 'ارز انتخاب‌شده برای این درگاه پشتیبانی نمی‌شود.',
+        'api key'        => 'کلید مخفی پذیرفته نشد.',
+        'secret'         => 'کلید مخفی پذیرفته نشد.',
+        'min sum'        => 'مبلغ از حداقل مجاز این درگاه کمتر است.',
+        'minimum'        => 'مبلغ از حداقل مجاز این درگاه کمتر است.',
+        'currency'       => 'ارز انتخاب‌شده برای این درگاه پشتیبانی نمی‌شود.',
+        'order_number'   => 'شمارهٔ سفارش برای Plisio معتبر نیست.',
     ];
     foreach ($map as $needle => $fa) {
         if (stripos($message, $needle) !== false) {
@@ -23142,95 +23556,172 @@ function plisio_error(array $res): string
     return mb_substr($message, 0, 140);
 }
 
+/** بدنهٔ یک عملیات/فاکتور پلیسیو را از پاسخ‌های مختلف بیرون می‌کشد */
+function plisio_operation_body(array $res): array
+{
+    $data = $res['data'] ?? null;
+    if (is_array($data) && array_is_list($data)) {
+        $first = $data[0] ?? null;
+        return is_array($first) ? $first : [];
+    }
+    if (is_array($data) && isset($data['operations']) && is_array($data['operations'])) {
+        $first = $data['operations'][0] ?? null;
+        return is_array($first) ? $first : [];
+    }
+    return is_array($data) ? $data : [];
+}
+
 function pay_plisio_status(array $payment): array
 {
-    $txnId = (string) $payment['authority'];
+    $txnId = trim((string) $payment['authority']);
     if ($txnId === '') {
         return ['ok' => false, 'state' => 'waiting', 'text' => 'شناسهٔ فاکتور Plisio ذخیره نشده است.'];
     }
-    $res = pay_json_get(gw_endpoint('plisio', gw_endpoint_default('plisio'))
-        . '/api/v1/operations?' . http_build_query([
-        'api_key' => gw_key('plisio'),
-        'search'  => $txnId,
-        'limit'   => 20,
-    ]));
-    $operations = $res['data']['operations'] ?? ($res['data'] ?? []);
-    if (!is_array($operations)) {
-        $operations = [];
+    $key = gw_key('plisio');
+    if ($key === '') {
+        return ['ok' => false, 'state' => 'waiting', 'text' => 'کلید Plisio ثبت نشده است.'];
     }
-    $match = null;
-    foreach ($operations as $operation) {
-        if (!is_array($operation)) {
-            continue;
+    /* مسیر رسمی مستندات: جزئیات همان تراکنش */
+    $res = pay_json_get(plisio_api_base() . '/api/v1/operations/' . rawurlencode($txnId)
+        . '?' . http_build_query(['api_key' => $key]));
+    $body = plisio_operation_body($res);
+    if ($body === []) {
+        /* پشتیبان: فهرست عملیات و انتخاب ردیفی که txn_id همان است */
+        $list = pay_json_get(plisio_api_base() . '/api/v1/operations?' . http_build_query([
+            'api_key' => $key,
+            'page'    => 1,
+            'limit'   => 50,
+            'search'  => $txnId,
+        ]));
+        $rows = $list['data']['operations'] ?? ($list['data'] ?? []);
+        if (is_array($rows)) {
+            foreach ($rows as $row) {
+                if (is_array($row) && (string) ($row['txn_id'] ?? '') === $txnId) {
+                    $body = $row;
+                    break;
+                }
+            }
         }
-        /* فقط همان فاکتور خودمان، نه هر عملیات دیگری */
-        if ((string) ($operation['txn_id'] ?? '') !== $txnId) {
-            continue;
+    }
+    if ($body === []) {
+        $why = plisio_error($res);
+        return ['ok' => false, 'state' => 'waiting',
+                'text' => 'وضعیت Plisio خوانده نشد: ' . $why];
+    }
+    /* فاکتور دیگری هرگز پرداخت این سفارش حساب نمی‌شود */
+    $orderNumber = (string) ($body['params']['order_number'] ?? ($body['order_number'] ?? ''));
+    $expectedRef = (string) (pay_meta($payment)['order_ref'] ?? '');
+    if ($orderNumber !== '' && $expectedRef !== ''
+        && ltrim($orderNumber, '0') !== ltrim($expectedRef, '0')) {
+        log_line('warning', 'plisio order mismatch', ['payment' => (int) $payment['id'],
+            'expected' => $expectedRef, 'got' => $orderNumber]);
+        return ['ok' => false, 'state' => 'waiting', 'text' => 'Plisio: فاکتور به این سفارش تعلق ندارد.'];
+    }
+    $status = strtolower(trim((string) ($body['status'] ?? '')));
+    /* مبلغ مبنا همیشه مبلغ دلاریِ همان فاکتور است، نه مبلغ کریپتو */
+    $paid = (float) ($body['params']['source_amount'] ?? ($body['source_amount'] ?? 0));
+    if ($paid <= 0) {
+        $paid = pay_expected($payment);
+    }
+    if (in_array($status, ['completed', 'mismatch'], true)) {
+        /* mismatch در پلیسیو یعنی بیشتر از مبلغ فاکتور رسیده، نه کمتر */
+        return pay_accept($payment, $paid, $txnId, $body);
+    }
+    if ($status === 'expired') {
+        $received = (float) ($body['amount'] ?? 0) + (float) ($body['pending_sum'] ?? 0);
+        if ($received > 0) {
+            /* مبلغ ناقص رسیده؛ فاکتور بسته نمی‌شود تا پول کاربر گم نشود */
+            log_line('warning', 'plisio partial payment', ['payment' => (int) $payment['id'],
+                'amount' => (string) $body['amount'], 'status' => $status]);
+            return ['ok' => false, 'state' => 'waiting',
+                    'text' => 'Plisio: مبلغ ناقص پرداخت شده و بررسی دستی لازم است.'];
         }
-        $orderNumber = (string) ($operation['order_number'] ?? ($operation['params']['order_number'] ?? ''));
-        $expectedRef = (string) (pay_meta($payment)['order_ref'] ?? '');
-        if ($orderNumber !== '' && $expectedRef !== '' && $orderNumber !== $expectedRef) {
-            continue;
-        }
-        $match = $operation;
-        break;
+        return plisio_expire_payment($payment, $status);
     }
-    if ($match === null) {
-        return ['ok' => false, 'state' => 'waiting', 'text' => 'Plisio: تراکنش هنوز ثبت نشده.'];
+    if (in_array($status, ['cancelled', 'cancelled duplicate', 'error'], true)) {
+        return plisio_expire_payment($payment, $status);
     }
-    $status = strtolower((string) ($match['status'] ?? ''));
-    $paid = (float) ($match['source_amount'] ?? ($match['invoice_total_sum'] ?? 0));
-    if ($status === 'completed') {
-        return pay_accept($payment, $paid > 0 ? $paid : pay_expected($payment), $txnId, $match);
-    }
-    if (in_array($status, ['cancelled', 'expired', 'error'], true)) {
-        $fresh = pay_get((int) $payment['id']) ?? $payment;
-        if ((string) $fresh['status'] === 'unpaid') {
-            pay_expire_one($fresh);
-        }
-        return ['ok' => false, 'state' => 'expired', 'text' => 'Plisio: ' . $status];
-    }
-    return ['ok' => false, 'state' => 'waiting', 'text' => 'Plisio: وضعیت ' . ($status !== '' ? $status : 'نامشخص')];
+    return ['ok' => false, 'state' => 'waiting',
+            'text' => 'Plisio: وضعیت ' . ($status !== '' ? $status : 'نامشخص')];
 }
 
-/** IPN پلیسیو — verify_hash با کلید API بررسی می‌شود */
+/** بستن پرداخت پرداخت‌نشده (وضعیت آن روی unpaid بودن قفل است) */
+function plisio_expire_payment(array $payment, string $status): array
+{
+    $fresh = pay_get((int) $payment['id']) ?? $payment;
+    if ((string) $fresh['status'] === 'unpaid') {
+        pay_expire_one($fresh);
+    }
+    return ['ok' => false, 'state' => 'expired', 'text' => 'Plisio: ' . $status];
+}
+
+/**
+ * اعتبارسنجی verify_hash کال‌بک Plisio.
+ *
+ * دو حالت رسمی:
+ *  ۱) کال‌بک فرم‌محور (PHP): حذف verify_hash، ksort، serialize، HMAC-SHA1
+ *  ۲) کال‌بک JSON (callback_url با json=true): همان JSON دریافتی بدون
+ *     فیلد verify_hash، با همان ترتیب کلیدها، HMAC-SHA1
+ * فقط کلید مخفی خود فروشگاه معتبر است و مقایسه زمان‌ثابت است.
+ */
+function plisio_verify_hash(array $fields, string $rawBody, string $secret): bool
+{
+    if ($secret === '') {
+        return false;
+    }
+    $given = trim((string) ($fields['verify_hash'] ?? ''));
+    if ($given === '') {
+        return false;
+    }
+    $candidates = [];
+
+    /* ۱) بدنهٔ JSON دست‌نخورده */
+    $raw = trim($rawBody);
+    if ($raw !== '' && str_starts_with($raw, '{')) {
+        $decoded = json_decode($raw, true);
+        if (is_array($decoded)) {
+            unset($decoded['verify_hash']);
+            $candidates[] = json_encode($decoded);
+            $candidates[] = json_encode($decoded, JSON_UNESCAPED_SLASHES);
+            $candidates[] = json_encode($decoded, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        }
+    }
+
+    /* ۲) کال‌بک فرم‌محور مطابق نمونهٔ رسمی PHP */
+    $sorted = $fields;
+    unset($sorted['verify_hash']);
+    ksort($sorted);
+    if (isset($sorted['expire_utc'])) {
+        $sorted['expire_utc'] = (string) $sorted['expire_utc'];
+    }
+    if (isset($sorted['tx_urls'])) {
+        $sorted['tx_urls'] = html_entity_decode((string) $sorted['tx_urls'], ENT_QUOTES | ENT_HTML5);
+    }
+    $candidates[] = serialize($sorted);
+    /* برای وقتی که کلیدها از قبل مرتب‌اند و بدنه serialize نشده باشد */
+    $candidates[] = json_encode($sorted, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+
+    foreach ($candidates as $payload) {
+        foreach (['sha1', 'sha256'] as $algo) {
+            if (hash_equals(hash_hmac($algo, $payload, $secret), $given)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/** IPN پلیسیو — بدنه فقط «تلنگر» است؛ وضعیت نهایی از API خوانده می‌شود */
 function pay_plisio_webhook(array $fields, string $rawBody, string $secret): array
 {
     if ($secret === '') {
         return ['ok' => false, 'code' => 500, 'text' => 'not configured'];
     }
-    $given = (string) ($fields['verify_hash'] ?? '');
-    if ($given === '') {
-        return ['ok' => false, 'code' => 400, 'text' => 'missing verify_hash'];
-    }
-    $clean = $fields;
-    unset($clean['verify_hash']);
-    ksort($clean);
-    if (isset($clean['expire_utc'])) {
-        $clean['expire_utc'] = (string) $clean['expire_utc'];
-    }
-    if (isset($clean['tx_urls'])) {
-        $clean['tx_urls'] = html_entity_decode((string) $clean['tx_urls']);
-    }
-    $variants = [
-        serialize($clean),                                   // تمپلیت رسمی PHP
-        json_encode($clean, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
-        trim($rawBody),
-    ];
-    $valid = false;
-    foreach ($variants as $payload) {
-        foreach (['sha1', 'sha256'] as $algo) {
-            if (hash_equals(hash_hmac($algo, $payload, $secret), $given)) {
-                $valid = true;
-                break 2;
-            }
-        }
-    }
-    if (!$valid) {
+    if (!plisio_verify_hash($fields, $rawBody, $secret)) {
         return ['ok' => false, 'code' => 403, 'text' => 'invalid verify_hash'];
     }
-    $orderRef = (string) ($fields['order_number'] ?? '');
-    $txnId = (string) ($fields['txn_id'] ?? '');
+    $orderRef = trim((string) ($fields['order_number'] ?? ''));
+    $txnId = trim((string) ($fields['txn_id'] ?? ''));
     $payment = $txnId !== '' ? pay_find_by_authority($txnId) : null;
     if ($payment === null && $orderRef !== '') {
         $order = DB::one('SELECT * FROM orders WHERE ref=?', [$orderRef]);
@@ -23242,7 +23733,9 @@ function pay_plisio_webhook(array $fields, string $rawBody, string $secret): arr
     if ($payment === null) {
         return ['ok' => false, 'code' => 404, 'text' => 'order not found'];
     }
-    /* باز هم وضعیت را از API می‌خوانیم؛ بدنه فقط «تلنگر» است */
+    if ((string) $payment['status'] === 'paid') {
+        return ['ok' => true, 'code' => 200, 'text' => 'paid'];
+    }
     $result = pay_plisio_status($payment);
     return ['ok' => (bool) ($result['ok'] ?? false), 'code' => 200,
             'text' => (string) ($result['state'] ?? 'waiting')];

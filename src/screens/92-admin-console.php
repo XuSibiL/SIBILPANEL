@@ -658,7 +658,18 @@ function pg_panel_dashboard_data(array $panel): array
             'mem_total' => 0, 'mem_used' => 0, 'devices' => 0, 'error' => ''];
     try {
         $client = new PgPanel($panel);
-        $info = $client->admin_info((string) ($panel['username'] ?? ''));
+        /* داشبورد خودِ پنل: آمار همان حساب کلید API ملاک است. برای ادمینی که
+           نام کاربری‌اش ثبت نشده یا در فهرست پیدا نشد، آمار کل پنل درست‌ترین
+           جواب است؛ مصرف کاربران فروخته‌شده هرگز از این مسیر خوانده نمی‌شود. */
+        $ownAdmin = trim((string) ($panel['username'] ?? ''));
+        try {
+            $info = $ownAdmin !== '' ? $client->admin_info($ownAdmin) : $client->own_admin_info();
+        } catch (Throwable $ex) {
+            if ($ex instanceof PanelError && $ex->status === 0) {
+                throw $ex;   // خطای اتصال واقعی
+            }
+            $info = $client->own_admin_info();
+        }
         $sys = $client->system_info();
         $out['online'] = true;
         $out['users'] = (int) ($info['total_users'] ?? ($sys['total_user'] ?? 0));

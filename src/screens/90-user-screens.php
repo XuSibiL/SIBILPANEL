@@ -1506,16 +1506,21 @@ function panel_live_info(array $panel, bool $withDevices = true): array
     }
     try {
         $client = new PgPanel($pgRow);
-        $info = $client->admin_info((string) $panel['panel_username']);
+        /* مصرف فقط از ادمینِ همین پنل خوانده می‌شود (نه آمار کل پنل) */
+        $info = panel_usage_bytes($pgRow, (int) ($panel['panel_admin_id'] ?? 0),
+            (string) $panel['panel_username']);
+        if ($info === null) {
+            throw new PanelError('خواندن مصرف از پنل ممکن نشد');
+        }
     } catch (Throwable $ex) {
         $out['error'] = mb_substr($ex->getMessage(), 0, 160);
         return $out;
     }
     $out['ok'] = true;
-    $out['used'] = (int) ($info['used_traffic'] ?? 0);
-    $out['limit'] = (int) ($info['data_limit'] ?? 0);
-    $out['users'] = (int) ($info['total_users'] ?? 0);
-    $out['status'] = (string) ($info['status'] ?? '');
+    $out['used'] = (int) $info['used'];
+    $out['limit'] = (int) $info['limit'];
+    $out['users'] = (int) $info['users'];
+    $out['status'] = (string) $info['status'];
     if ($withDevices && set_bool('device_guard_on', true)) {
         try {
             $users = $client->users_of((string) $panel['panel_username'], 200);

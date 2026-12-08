@@ -3,6 +3,116 @@ declare(strict_types=1);
 
 /* 8) PasarGuard API client */
 
+/*
+ * سلامتِ لینک هر پنل پاسارگارد.
+ *
+ * اگر یک پنل از دسترس خارج شود، هر درخواست تا پایان مهلت شبکه منتظر می‌ماند
+ * و چون متر و گردانندهٔ دستگاه‌ها پنل‌ها را پشت سر هم می‌خوانند، ربات دقیقه‌ها
+ * قفل می‌شد. این‌جا نتیجهٔ هر تماس ذخیره می‌شود: پنلی که تازه خطا داده تا
+ * پایان دورهٔ خنک‌شدن (پیش‌فرض ۱۲۰ ثانیه) بدون تماس شبکه «در دسترس نیست»
+ * شمرده می‌شود؛ بنابراین حلقه سریع رد می‌شود و به کاربر هم چیزی نمی‌چسبد.
+ * به‌محض اینکه یک تماس موفق شود، همان پنل بلافاصله از این فهرست بیرون می‌آید
+ * و متر، ساعت‌های عقب‌افتاده را همان‌جا و فقط یک بار حساب می‌کند.
+ */
+function panel_link_health_file(): string
+{
+    return panel_home() . '/panel_link_health.json';
+}
+
+function panel_link_health_all(): array
+{
+    if (isset($GLOBALS['panel_link_health_cache'])
+        && is_array($GLOBALS['panel_link_health_cache'])) {
+        return $GLOBALS['panel_link_health_cache'];
+    }
+    $cache = [];
+    $GLOBALS['panel_link_health_cache'] = [];
+    $file = panel_link_health_file();
+    if (!is_file($file)) {
+        return $cache;
+    }
+    $raw = @file_get_contents($file);
+    $data = is_string($raw) ? json_decode($raw, true) : null;
+    if (!is_array($data)) {
+        return $cache;
+    }
+    foreach ($data as $key => $row) {
+        if (is_array($row)) {
+            $cache[(string) $key] = $row;
+        }
+    }
+    $GLOBALS['panel_link_health_cache'] = $cache;
+    return $cache;
+}
+
+function panel_link_health_key(array $panelRow): string
+{
+    $id = (int) ($panelRow['id'] ?? 0);
+    $url = normalize_panel_url((string) ($panelRow['url'] ?? ''));
+    return $id . '|' . $url;
+}
+
+function panel_link_cooldown_seconds(): int
+{
+    return max(30, min(900, set_int('panel_link_cooldown', 120)));
+}
+
+/** آیا این پنل همین حالا «قطع» است و تماس شبکه‌اش باید رد شود؟ */
+function panel_link_offline(array $panelRow, ?int $at = null): bool
+{
+    if ((int) ($panelRow['id'] ?? 0) <= 0) {
+        return false;
+    }
+    $state = panel_link_health_all()[panel_link_health_key($panelRow)] ?? null;
+    if (!is_array($state) || empty($state['fail']) || !empty($state['ok'])) {
+        return false;
+    }
+    $now = $at ?? now_ts();
+    return ($now - (int) $state['fail']) < panel_link_cooldown_seconds();
+}
+
+function panel_link_health_write(array $state): void
+{
+    @file_put_contents(panel_link_health_file(),
+        json_encode($state, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
+}
+
+/** ثبت نتیجهٔ یک تماس با پنل */
+function panel_link_note(array $panelRow, bool $ok, string $why = ''): void
+{
+    $id = (int) ($panelRow['id'] ?? 0);
+    if ($id <= 0) {
+        return;
+    }
+    $key = panel_link_health_key($panelRow);
+    $all = panel_link_health_all();
+    $prev = is_array($all[$key] ?? null) ? $all[$key] : [];
+    $wasOffline = !empty($prev['fail']) && empty($prev['ok']);
+    $now = now_ts();
+    if ($ok) {
+        $all[$key] = ['ok' => $now, 'fail' => 0, 'why' => ''];
+        if ($wasOffline) {
+            log_line('info', 'panel link restored', ['panel' => $id,
+                'offline_for' => $now - (int) $prev['fail']]);
+        }
+    } else {
+        $all[$key] = ['ok' => 0, 'fail' => $now,
+                      'why' => mb_substr($why, 0, 200)];
+        if (!$wasOffline || ($now - (int) $prev['fail']) >= 600) {
+            log_line('warning', 'panel link offline', ['panel' => $id, 'why' => $all[$key]['why']]);
+        }
+    }
+    /* ردیف‌های قدیمی‌تر از یک روز نگه داشته نمی‌شوند */
+    foreach ($all as $k => $row) {
+        if ($now - max((int) ($row['fail'] ?? 0), (int) ($row['ok'] ?? 0)) > 86400) {
+            unset($all[$k]);
+        }
+    }
+    panel_link_health_write($all);
+    $GLOBALS['panel_link_health_cache'] = $all;
+}
+
+
 final class PanelError extends RuntimeException
 {
     public function __construct(string $message, public int $status = 0)
@@ -114,18 +224,26 @@ final class PgPanel
         $base = normalize_panel_url((string) $this->row['url']);
         $url = $base . $path . ($query ? '?' . http_build_query($query) : '');
         $this->login();
+        /* پنلی که همین حالا خطای اتصال داده، تا پایان دورهٔ خنک‌شدن تماس نمی‌گیرد
+           (نه ربات قفل می‌شود، نه مهلت شبکه چند بار سوخته می‌شود). */
+        if (panel_link_offline($this->row)) {
+            throw new PanelError('connection failed: panel link is offline (retry later)');
+        }
         $headers = ['Accept: application/json', 'X-Api-Key: ' . $this->apiKey];
         $body = null;
         if ($json !== null) {
             $headers[] = 'Content-Type: application/json';
             $body = json_encode($json, JSON_UNESCAPED_UNICODE);
         }
-        [$payload, $error, $status] = http_request($method, $url, $headers, $body, true,
-            isset($GLOBALS['wallet_status_timeout']) ? (int)$GLOBALS['wallet_status_timeout']
-                : max(5, min(120, set_int('panel_test_timeout', 20))));
+        $timeout = isset($GLOBALS['wallet_status_timeout']) ? (int) $GLOBALS['wallet_status_timeout']
+            : max(5, min(120, set_int('panel_test_timeout', 20)));
+        [$payload, $error, $status] = http_request($method, $url, $headers, $body, true, $timeout);
         if ($payload === null) {
+            panel_link_note($this->row, false, (string) $error);
             throw new PanelError('connection failed: ' . $error);
         }
+        /* پاسخ HTTP دریافت شد؛ لینک پنل سالم است (حتی اگر خود درخواست ۴xx باشد) */
+        panel_link_note($this->row, true);
         $decoded = json_decode((string) $payload, true);
         if ($status >= 400) {
             $detail = panel_error_detail($decoded, (string) $payload);
@@ -144,6 +262,13 @@ final class PgPanel
     }
 
     public function me(): array
+    {
+        $this->login();
+        return $this->request('GET', '/api/admin');
+    }
+
+    /** آمار حسابِ خودِ کلید API — فقط برای داشبورد خود پنل، نه مصرف کاربر فروخته‌شده */
+    public function own_admin_info(): array
     {
         $this->login();
         return $this->request('GET', '/api/admin');
@@ -231,18 +356,30 @@ final class PgPanel
      * PasarGuard این اطلاعات را در فهرست ادمین‌ها برمی‌گرداند:
      * GET /api/admins?username=<u>  → { admins: [AdminDetails], ... }
      */
+    /**
+     * اطلاعات یک ادمینِ فروخته‌شده از خود پنل.
+     *
+     * ⚠️ درس گرفته‌شده (خطای «۱۴۲ گیگ»): این تابع قبلاً اگر نام کاربری خالی
+     * بود، /api/admin را می‌خواند که اطلاعاتِ ادمینِ روتِ همان کلید API است
+     * و مصرف کل پنل را برمی‌گرداند؛ نتیجه اینکه مصرف کل پنل به حساب یک
+     * کاربر فروخته‌شده گذاشته می‌شد. همچنین اگر جست‌وجو نتیجه نمی‌داد،
+     * اولین ردیف فهرست (ادمین دیگر) برگردانده می‌شد.
+     *
+     * حالا فقط و فقط ردیفی برمی‌گردد که نام کاربری‌اش دقیقاً همان باشد؛
+     * در غیر این صورت خطا می‌دهد و هیچ مصرفی جعل نمی‌شود.
+     */
     public function admin_info(string $username): array
     {
         $this->login();
         $username = trim($username);
         if ($username === '') {
-            return $this->request('GET', '/api/admin');
+            throw new PanelError('admin username is empty; refusing to read panel-wide stats');
         }
         $data = $this->request('GET', '/api/admins', null, [
             'username' => $username,
-            'limit'    => 1,
+            'limit'    => 50,
         ]);
-        $admins = $data['admins'] ?? [];
+        $admins = $data['admins'] ?? ($data['users'] ?? []);
         if (is_array($admins)) {
             foreach ($admins as $row) {
                 if (is_array($row)
@@ -250,11 +387,61 @@ final class PgPanel
                     return $row;
                 }
             }
-            if (isset($admins[0]) && is_array($admins[0])) {
-                return $admins[0];
+        }
+        /* بعضی نسخه‌ها مسیر تک‌ادمین را مستقیم می‌دهند */
+        try {
+            $one = $this->request('GET', '/api/admin/by-username/' . rawurlencode($username));
+            if (is_array($one) && mb_strtolower((string) ($one['username'] ?? '')) === mb_strtolower($username)) {
+                return $one;
+            }
+        } catch (Throwable $ex) {
+            if ($ex instanceof PanelError && $ex->status === 0) {
+                throw $ex;   // خطای اتصال؛ نتیجهٔ «ادمین پیدا نشد» جعل نمی‌شود
             }
         }
-        return $data;
+        throw new PanelError('admin not found: ' . $username);
+    }
+
+    /**
+     * پیدا کردن نام کاربری یک ادمین با شناسهٔ عددی‌اش.
+     * فقط برای ردیف‌های قدیمی که نام کاربری پنلشان خالی مانده استفاده
+     * می‌شود تا مصرفشان از قلم نیفتد؛ تطبیق هم دقیقاً بر اساس همان id است.
+     */
+    public function admin_username_by_id(int $adminId): string
+    {
+        $this->login();
+        if ($adminId <= 0) {
+            throw new PanelError('admin id is invalid');
+        }
+        if (isset($GLOBALS['pg_admin_name_cache'][$adminId])) {
+            return (string) $GLOBALS['pg_admin_name_cache'][$adminId];
+        }
+        $offset = 0;
+        for ($page = 0; $page < 10; $page++) {
+            $data = $this->request('GET', '/api/admins', null, [
+                'limit'  => 1000,
+                'offset' => $offset,
+            ]);
+            $rows = $data['admins'] ?? [];
+            if (!is_array($rows) || $rows === []) {
+                break;
+            }
+            foreach ($rows as $row) {
+                if (is_array($row) && (int) ($row['id'] ?? 0) === $adminId) {
+                    $username = trim((string) ($row['username'] ?? ''));
+                    if ($username === '') {
+                        break;
+                    }
+                    $GLOBALS['pg_admin_name_cache'][$adminId] = $username;
+                    return $username;
+                }
+            }
+            if (count($rows) < 1000) {
+                break;
+            }
+            $offset += count($rows);
+        }
+        throw new PanelError('admin id ' . $adminId . ' not found on panel');
     }
 
     public function delete_admin(int $id): void
@@ -360,10 +547,19 @@ final class PgPanel
             ['status' => $state]);
     }
 
-    /** مصرف/سقف ادمین از خود پنل */
+    /** مصرف/سقف ادمین فروخته‌شده از خود پنل (هرگز مصرف کل پنل) */
     public function usage(int $adminId, string $username = ''): array
     {
-        return $this->admin_info($username);
+        $username = trim($username);
+        if ($username === '') {
+            throw new PanelError('sold panel username is empty; usage cannot be measured');
+        }
+        $info = $this->admin_info($username);
+        $got = mb_strtolower(trim((string) ($info['username'] ?? '')));
+        if ($got !== mb_strtolower($username)) {
+            throw new PanelError('usage response belongs to another admin');
+        }
+        return $info;
     }
 
     /** کاربران یک ادمین (برای شمارش دستگاه‌ها و بررسی تخلف) */

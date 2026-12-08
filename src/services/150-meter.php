@@ -3,29 +3,121 @@ declare(strict_types=1);
 
 /* 18) Usage meter — اجارهٔ ساعتی + مصرف هر گیگ */
 
-/** خواندن مصرف یک ادمین از پنل (بایت مصرف‌شده) */
+/**
+ * مصرف یک پنلِ فروخته‌شده = مصرف ادمینِ همان پنل در پاسارگارد.
+ *
+ * قواعد این تابع (تجربهٔ خطای «۱۴۲ گیگ»):
+ *  ۱) فقط با نام کاربری همان پنل خوانده می‌شود؛ اگر نام کاربری خالی باشد هیچ
+ *     عددی برنمی‌گردد (قبلاً مصرف کل پنل روی حساب یک کاربر می‌افتاد).
+ *  ۲) اگر «used_traffic» ادمین در پاسخ نبود، مصرف از جمع کاربران همان ادمین
+ *     حساب می‌شود تا با هر تعداد کاربر، مصرف ثبت شود و صفر جا نماند.
+ *  ۳) اگر عدد ادمین و جمع کاربرانش خیلی فاصله داشته باشند، فقط لاگ می‌شود
+ *     (مصرف حذف نمی‌شود) تا معلوم باشد کدام پنل عددِ عجیب می‌دهد.
+ *  ۴) پنلی که لینکش قطع است بدون تماس شبکه رد می‌شود؛ ساعت‌های عقب‌افتاده در
+ *     اولین تماس موفق و فقط یک بار حساب می‌شوند.
+ */
 function panel_usage_bytes(array $panelRow, int $adminId, string $username = ''): ?array
 {
-    if ($adminId <= 0 && trim($username) === '') {
+    $username = trim($username);
+    if ($adminId <= 0 && $username === '') {
         return null;
+    }
+    if ($username === '') {
+        /* ردیف قدیمی بدون نام کاربری پنل: نام ادمین از خود پنل و دقیقاً با
+           همان شناسه پیدا می‌شود تا مصرفش از قلم نیفتد (هرگز آمار کل پنل). */
+        try {
+            $resolver = new PgPanel($panelRow);
+            $username = $resolver->admin_username_by_id($adminId);
+            log_line('info', 'sold panel username repaired from panel',
+                ['pg_panel' => (int) ($panelRow['id'] ?? 0), 'admin_id' => $adminId]);
+        } catch (Throwable $ex) {
+            log_line('warning', 'usage skipped: sold panel has no admin username',
+                ['pg_panel' => (int) ($panelRow['id'] ?? 0), 'admin_id' => $adminId,
+                 'why' => $ex->getMessage()]);
+            return null;
+        }
+    }
+    if (panel_link_offline($panelRow)) {
+        return null;   // لینک پنل قطع است؛ تلاش بعدی بعد از دورهٔ خنک‌شدن
     }
     try {
         $client = new PgPanel($panelRow);
         $data = $client->usage($adminId, $username);
     } catch (Throwable $ex) {
-        log_line('warning', 'usage fetch failed: ' . $ex->getMessage());
+        log_line('warning', 'usage fetch failed: ' . $ex->getMessage(),
+            ['pg_panel' => (int) ($panelRow['id'] ?? 0), 'username' => $username]);
         return null;
     }
     $used = $data['used_traffic'] ?? null;
+    $users = (int) ($data['total_users'] ?? 0);
     if ($used === null) {
-        return null;
+        $sum = panel_users_traffic_sum($client, $username);
+        if ($sum === null) {
+            log_line('warning', 'usage missing in panel response',
+                ['pg_panel' => (int) ($panelRow['id'] ?? 0), 'username' => $username]);
+            return null;
+        }
+        if ($users <= 0) {
+            $users = $sum['users'];
+        }
+        $used = $sum['bytes'];
+    } else {
+        $used = (int) $used;
+        /* فقط برای شفافیت؛ عدد پنل حذف نمی‌شود */
+        if (($data['total_users'] ?? null) !== null) {
+            $sum = panel_users_traffic_sum($client, $username, true);
+            if ($sum !== null && $sum['users'] > 0
+                && abs($sum['bytes'] - $used) > 5 * USAGE_BILL_BYTES) {
+                log_line('warning', 'usage mismatch between admin and users',
+                    ['pg_panel' => (int) ($panelRow['id'] ?? 0), 'username' => $username,
+                     'admin_used' => $used, 'users_sum' => $sum['bytes'],
+                     'users' => $sum['users']]);
+            }
+        }
     }
     return [
         'used'   => (int) $used,
         'limit'  => (int) ($data['data_limit'] ?? 0),
         'status' => (string) ($data['status'] ?? ''),
-        'users'  => (int) ($data['total_users'] ?? 0),
+        'users'  => $users,
     ];
+}
+
+/**
+ * جمع مصرف همهٔ کاربران یک ادمین (صفحه‌به‌صفحه، با هر تعداد کاربر).
+ * خروجی null یعنی فهرست قابل اعتماد خوانده نشد.
+ */
+function panel_users_traffic_sum(PgPanel $client, string $username, bool $bestEffort = false): ?array
+{
+    try {
+        $rows = $client->users_of_all($username);
+    } catch (Throwable $ex) {
+        if ($bestEffort) {
+            return null;
+        }
+        log_line('warning', 'users list failed for usage sum: ' . $ex->getMessage(),
+            ['username' => $username]);
+        try {
+            $rows = $client->users_of($username, 1000);
+        } catch (Throwable $ex2) {
+            log_line('warning', 'users page failed for usage sum: ' . $ex2->getMessage(),
+                ['username' => $username]);
+            return null;
+        }
+    }
+    $bytes = 0;
+    $seen = 0;
+    foreach ($rows as $row) {
+        if (!is_array($row) || !array_key_exists('used_traffic', $row)) {
+            continue;
+        }
+        $bytes += max(0, (int) $row['used_traffic']);
+        $seen++;
+    }
+    if ($seen === 0 && $rows !== []) {
+        return null;   // فهرست آمده ولی مصرف نداشته؛ نتیجهٔ صفر جعل نمی‌شود
+    }
+    return ['bytes' => $bytes, 'users' => max($seen, count($rows))];
 }
 
 /**

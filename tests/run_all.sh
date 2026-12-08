@@ -26,6 +26,7 @@ tests=(
   "php tests/test_v318_unlimited.php"
   "php tests/test_trial_quota_and_unlimited_min_balance.php"
   "php tests/test_rbac_force_join.php"
+  "php tests/test_gateway_usage_and_nav.php"
   "bash tests/test_cli_safety.sh"
 )
 

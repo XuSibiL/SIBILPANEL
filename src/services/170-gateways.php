@@ -2244,7 +2244,35 @@ function pay_nowpay_webhook(array $body, string $_rawBody, string $_signature): 
             'text' => (string) ($result['state'] ?? 'waiting')];
 }
 
-/* Plisio ───────────────────────────────────────────────────────────────── */
+/* Plisio ───────────────────────────────────────────────────────────────── *
+ * بازنویسی کامل مطابق مستندات رسمی Plisio (api.plisio.net/api/v1):
+ *   GET  /invoices/new?api_key=…&source_currency=…&source_amount=…
+ *   GET  /operations/{txn_id}?api_key=…          ← وضعیت همان فاکتور
+ *   کال‌بک: POST با فیلد verify_hash
+ *          فرم/PHP : HMAC-SHA1 روی PHP serialize(ksort(fields)) با کلید مخفی
+ *          JSON    : HMAC-SHA1 روی همان JSON دریافتی، بدون فیلد verify_hash
+ * کلید مخفی همان Secret key است؛ مبلغ فاکتور همیشه از تومان به دلار تبدیل
+ * شده و با source_currency/source_amount فرستاده می‌شود.
+ */
+
+/** آدرس پایهٔ API پلیسیو (قابل تغییر توسط ادمین) */
+function plisio_api_base(): string
+{
+    $base = gw_endpoint('plisio', gw_endpoint_default('plisio'));
+    return $base !== '' ? $base : 'https://api.plisio.net';
+}
+
+/** مبلغ دلاریِ این پرداخت، با دو رقم اعشار و بدون جداکنندهٔ هزارگان */
+function plisio_source_amount(array $payment): float
+{
+    $meta = pay_meta($payment);
+    $amount = (float) ($meta['fiat_amount'] ?? 0);
+    if ($amount <= 0) {
+        $order = (int) ($payment['amount'] ?? 0);
+        $amount = gw_fiat_amount('plisio', $order);
+    }
+    return $amount > 0 ? round($amount, 2) : 0.0;
+}
 
 function pay_plisio_create(array $payment, array $order): array
 {
@@ -2252,33 +2280,56 @@ function pay_plisio_create(array $payment, array $order): array
     if ($key === '') {
         return ['ok' => false, 'url' => '', 'text' => 'کلید Plisio ثبت نشده است.'];
     }
-    $meta = pay_meta($payment);
-    $amount = (float) ($meta['fiat_amount'] ?? 0);
+    $amount = plisio_source_amount($payment);
     if ($amount <= 0) {
-        return ['ok' => false, 'url' => '', 'text' => 'نرخ تبدیل Plisio تنظیم نشده است.'];
+        return ['ok' => false, 'url' => '',
+                'text' => 'مبلغ فاکتور Plisio صفر است؛ نرخ تبدیل دلار را بررسی کنید.'];
     }
-    $query = http_build_query([
+    $meta = pay_meta($payment);
+    $currency = strtoupper(trim((string) ($meta['fiat_currency'] ?? 'USD')));
+    if ($currency === '' || $currency === 'IRR' || $currency === 'IRT' || $currency === 'TOMAN') {
+        $currency = 'USD';
+    }
+    /* callback باید json=true داشته باشد تا امضای HMAC روی JSON بررسی شود */
+    $callback = pay_callback_url('plisio');
+    if ($callback !== '') {
+        $callback .= (str_contains($callback, '?') ? '&' : '?') . 'json=true';
+    }
+    $expire = max(1, set_int('pay_expire_minutes', 30));
+    $query = [
         'api_key'         => $key,
-        'source_currency' => strtoupper((string) ($meta['fiat_currency'] ?? 'USD')),
-        'source_amount'   => $amount,
+        'source_currency' => $currency,
+        'source_amount'   => number_format($amount, 2, '.', ''),
         'order_number'    => (string) $order['ref'],
-        'order_name'      => 'Order ' . $order['ref'],
-        'language'        => 'fa',
-        'callback_url'    => pay_callback_url('plisio') . '?json=true',
-        'success_callback_url' => web_base() . '/pay/plisio?return=1',
-        'fail_callback_url'    => web_base() . '/pay/plisio?fail=1',
-        'expire_min'      => max(1, set_int('pay_expire_minutes', 30)),
-        'plugin'          => 'panel-service',
+        'order_name'      => mb_substr('Order ' . (string) $order['ref'], 0, 100),
+        'description'     => mb_substr('Order ' . (string) $order['ref'], 0, 200),
+        /* زبان: پلیسیو فقط en_US را پشتیبانی می‌کند */
+        'language'        => 'en_US',
+        'expire_min'      => $expire,
+        /* تلاش دوبارهٔ پرداخت همان سفارش، خطای «order_number تکراری» نمی‌دهد */
+        'return_existing' => 'true',
+        'plugin'          => 'sibil-panel',
         'version'         => PANEL_VERSION,
-    ]);
-    $res = pay_json_get(gw_endpoint('plisio', gw_endpoint_default('plisio'))
-        . '/api/v1/invoices/new?' . $query);
-    $url = (string) ($res['data']['invoice_url'] ?? '');
-    $txnId = (string) ($res['data']['txn_id'] ?? '');
-    if (strtolower((string) ($res['status'] ?? '')) !== 'success' || $url === '' || $txnId === '') {
+    ];
+    if ($callback !== '') {
+        $query['callback_url'] = $callback;
+    }
+    $query['success_callback_url'] = web_base() . '/pay/plisio?return=1';
+    $query['fail_callback_url']    = web_base() . '/pay/plisio?fail=1';
+
+    $res = pay_json_get(plisio_api_base() . '/api/v1/invoices/new?' . http_build_query($query));
+    $data = is_array($res['data'] ?? null) ? $res['data'] : [];
+    $status = strtolower(trim((string) ($res['status'] ?? '')));
+    $url = trim((string) ($data['invoice_url'] ?? ''));
+    $txnId = trim((string) ($data['txn_id'] ?? ''));
+    /* در حالت وایت‌لیبل، پاسخ فقط txn_id و invoice_url دارد و status ندارد */
+    if ($url === '' || $txnId === '' || ($status !== '' && $status !== 'success')) {
         $reason = plisio_error($res);
         return ['ok' => false, 'url' => '', 'text' => 'Plisio: ' . $reason,
             'report_reason' => $reason, 'report_status' => (int) ($res['_status'] ?? 0)];
+    }
+    if (!str_starts_with($url, 'https://')) {
+        $url = 'https://' . ltrim($url, '/');
     }
     pay_set_authority((int) $payment['id'], $txnId, $res);
     return ['ok' => true, 'url' => $url, 'text' => 'Plisio'];
@@ -2288,16 +2339,23 @@ function plisio_error(array $res): string
 {
     $message = $res['data']['message'] ?? ($res['message'] ?? '');
     if (is_array($message)) {
-        $message = implode(' · ', array_map('strval', $message));
+        $message = implode(' · ', array_map(static fn ($v): string => is_scalar($v)
+            ? (string) $v : (string) json_encode($v, JSON_UNESCAPED_UNICODE), $message));
     }
     $message = trim((string) $message);
     if ($message === '') {
+        if (!empty($res['_error'])) {
+            return 'ارتباط با Plisio برقرار نشد (' . mb_substr((string) $res['_error'], 0, 80) . ')';
+        }
         $message = pay_error_text($res, 'خطای نامشخص از Plisio');
     }
     $map = [
-        'api key' => 'کلید API پذیرفته نشد.',
-        'min sum' => 'مبلغ از حداقل مجاز این درگاه کمتر است.',
-        'currency' => 'ارز انتخاب‌شده برای این درگاه پشتیبانی نمی‌شود.',
+        'api key'        => 'کلید مخفی پذیرفته نشد.',
+        'secret'         => 'کلید مخفی پذیرفته نشد.',
+        'min sum'        => 'مبلغ از حداقل مجاز این درگاه کمتر است.',
+        'minimum'        => 'مبلغ از حداقل مجاز این درگاه کمتر است.',
+        'currency'       => 'ارز انتخاب‌شده برای این درگاه پشتیبانی نمی‌شود.',
+        'order_number'   => 'شمارهٔ سفارش برای Plisio معتبر نیست.',
     ];
     foreach ($map as $needle => $fa) {
         if (stripos($message, $needle) !== false) {
@@ -2307,95 +2365,172 @@ function plisio_error(array $res): string
     return mb_substr($message, 0, 140);
 }
 
+/** بدنهٔ یک عملیات/فاکتور پلیسیو را از پاسخ‌های مختلف بیرون می‌کشد */
+function plisio_operation_body(array $res): array
+{
+    $data = $res['data'] ?? null;
+    if (is_array($data) && array_is_list($data)) {
+        $first = $data[0] ?? null;
+        return is_array($first) ? $first : [];
+    }
+    if (is_array($data) && isset($data['operations']) && is_array($data['operations'])) {
+        $first = $data['operations'][0] ?? null;
+        return is_array($first) ? $first : [];
+    }
+    return is_array($data) ? $data : [];
+}
+
 function pay_plisio_status(array $payment): array
 {
-    $txnId = (string) $payment['authority'];
+    $txnId = trim((string) $payment['authority']);
     if ($txnId === '') {
         return ['ok' => false, 'state' => 'waiting', 'text' => 'شناسهٔ فاکتور Plisio ذخیره نشده است.'];
     }
-    $res = pay_json_get(gw_endpoint('plisio', gw_endpoint_default('plisio'))
-        . '/api/v1/operations?' . http_build_query([
-        'api_key' => gw_key('plisio'),
-        'search'  => $txnId,
-        'limit'   => 20,
-    ]));
-    $operations = $res['data']['operations'] ?? ($res['data'] ?? []);
-    if (!is_array($operations)) {
-        $operations = [];
+    $key = gw_key('plisio');
+    if ($key === '') {
+        return ['ok' => false, 'state' => 'waiting', 'text' => 'کلید Plisio ثبت نشده است.'];
     }
-    $match = null;
-    foreach ($operations as $operation) {
-        if (!is_array($operation)) {
-            continue;
+    /* مسیر رسمی مستندات: جزئیات همان تراکنش */
+    $res = pay_json_get(plisio_api_base() . '/api/v1/operations/' . rawurlencode($txnId)
+        . '?' . http_build_query(['api_key' => $key]));
+    $body = plisio_operation_body($res);
+    if ($body === []) {
+        /* پشتیبان: فهرست عملیات و انتخاب ردیفی که txn_id همان است */
+        $list = pay_json_get(plisio_api_base() . '/api/v1/operations?' . http_build_query([
+            'api_key' => $key,
+            'page'    => 1,
+            'limit'   => 50,
+            'search'  => $txnId,
+        ]));
+        $rows = $list['data']['operations'] ?? ($list['data'] ?? []);
+        if (is_array($rows)) {
+            foreach ($rows as $row) {
+                if (is_array($row) && (string) ($row['txn_id'] ?? '') === $txnId) {
+                    $body = $row;
+                    break;
+                }
+            }
         }
-        /* فقط همان فاکتور خودمان، نه هر عملیات دیگری */
-        if ((string) ($operation['txn_id'] ?? '') !== $txnId) {
-            continue;
+    }
+    if ($body === []) {
+        $why = plisio_error($res);
+        return ['ok' => false, 'state' => 'waiting',
+                'text' => 'وضعیت Plisio خوانده نشد: ' . $why];
+    }
+    /* فاکتور دیگری هرگز پرداخت این سفارش حساب نمی‌شود */
+    $orderNumber = (string) ($body['params']['order_number'] ?? ($body['order_number'] ?? ''));
+    $expectedRef = (string) (pay_meta($payment)['order_ref'] ?? '');
+    if ($orderNumber !== '' && $expectedRef !== ''
+        && ltrim($orderNumber, '0') !== ltrim($expectedRef, '0')) {
+        log_line('warning', 'plisio order mismatch', ['payment' => (int) $payment['id'],
+            'expected' => $expectedRef, 'got' => $orderNumber]);
+        return ['ok' => false, 'state' => 'waiting', 'text' => 'Plisio: فاکتور به این سفارش تعلق ندارد.'];
+    }
+    $status = strtolower(trim((string) ($body['status'] ?? '')));
+    /* مبلغ مبنا همیشه مبلغ دلاریِ همان فاکتور است، نه مبلغ کریپتو */
+    $paid = (float) ($body['params']['source_amount'] ?? ($body['source_amount'] ?? 0));
+    if ($paid <= 0) {
+        $paid = pay_expected($payment);
+    }
+    if (in_array($status, ['completed', 'mismatch'], true)) {
+        /* mismatch در پلیسیو یعنی بیشتر از مبلغ فاکتور رسیده، نه کمتر */
+        return pay_accept($payment, $paid, $txnId, $body);
+    }
+    if ($status === 'expired') {
+        $received = (float) ($body['amount'] ?? 0) + (float) ($body['pending_sum'] ?? 0);
+        if ($received > 0) {
+            /* مبلغ ناقص رسیده؛ فاکتور بسته نمی‌شود تا پول کاربر گم نشود */
+            log_line('warning', 'plisio partial payment', ['payment' => (int) $payment['id'],
+                'amount' => (string) $body['amount'], 'status' => $status]);
+            return ['ok' => false, 'state' => 'waiting',
+                    'text' => 'Plisio: مبلغ ناقص پرداخت شده و بررسی دستی لازم است.'];
         }
-        $orderNumber = (string) ($operation['order_number'] ?? ($operation['params']['order_number'] ?? ''));
-        $expectedRef = (string) (pay_meta($payment)['order_ref'] ?? '');
-        if ($orderNumber !== '' && $expectedRef !== '' && $orderNumber !== $expectedRef) {
-            continue;
-        }
-        $match = $operation;
-        break;
+        return plisio_expire_payment($payment, $status);
     }
-    if ($match === null) {
-        return ['ok' => false, 'state' => 'waiting', 'text' => 'Plisio: تراکنش هنوز ثبت نشده.'];
+    if (in_array($status, ['cancelled', 'cancelled duplicate', 'error'], true)) {
+        return plisio_expire_payment($payment, $status);
     }
-    $status = strtolower((string) ($match['status'] ?? ''));
-    $paid = (float) ($match['source_amount'] ?? ($match['invoice_total_sum'] ?? 0));
-    if ($status === 'completed') {
-        return pay_accept($payment, $paid > 0 ? $paid : pay_expected($payment), $txnId, $match);
-    }
-    if (in_array($status, ['cancelled', 'expired', 'error'], true)) {
-        $fresh = pay_get((int) $payment['id']) ?? $payment;
-        if ((string) $fresh['status'] === 'unpaid') {
-            pay_expire_one($fresh);
-        }
-        return ['ok' => false, 'state' => 'expired', 'text' => 'Plisio: ' . $status];
-    }
-    return ['ok' => false, 'state' => 'waiting', 'text' => 'Plisio: وضعیت ' . ($status !== '' ? $status : 'نامشخص')];
+    return ['ok' => false, 'state' => 'waiting',
+            'text' => 'Plisio: وضعیت ' . ($status !== '' ? $status : 'نامشخص')];
 }
 
-/** IPN پلیسیو — verify_hash با کلید API بررسی می‌شود */
+/** بستن پرداخت پرداخت‌نشده (وضعیت آن روی unpaid بودن قفل است) */
+function plisio_expire_payment(array $payment, string $status): array
+{
+    $fresh = pay_get((int) $payment['id']) ?? $payment;
+    if ((string) $fresh['status'] === 'unpaid') {
+        pay_expire_one($fresh);
+    }
+    return ['ok' => false, 'state' => 'expired', 'text' => 'Plisio: ' . $status];
+}
+
+/**
+ * اعتبارسنجی verify_hash کال‌بک Plisio.
+ *
+ * دو حالت رسمی:
+ *  ۱) کال‌بک فرم‌محور (PHP): حذف verify_hash، ksort، serialize، HMAC-SHA1
+ *  ۲) کال‌بک JSON (callback_url با json=true): همان JSON دریافتی بدون
+ *     فیلد verify_hash، با همان ترتیب کلیدها، HMAC-SHA1
+ * فقط کلید مخفی خود فروشگاه معتبر است و مقایسه زمان‌ثابت است.
+ */
+function plisio_verify_hash(array $fields, string $rawBody, string $secret): bool
+{
+    if ($secret === '') {
+        return false;
+    }
+    $given = trim((string) ($fields['verify_hash'] ?? ''));
+    if ($given === '') {
+        return false;
+    }
+    $candidates = [];
+
+    /* ۱) بدنهٔ JSON دست‌نخورده */
+    $raw = trim($rawBody);
+    if ($raw !== '' && str_starts_with($raw, '{')) {
+        $decoded = json_decode($raw, true);
+        if (is_array($decoded)) {
+            unset($decoded['verify_hash']);
+            $candidates[] = json_encode($decoded);
+            $candidates[] = json_encode($decoded, JSON_UNESCAPED_SLASHES);
+            $candidates[] = json_encode($decoded, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        }
+    }
+
+    /* ۲) کال‌بک فرم‌محور مطابق نمونهٔ رسمی PHP */
+    $sorted = $fields;
+    unset($sorted['verify_hash']);
+    ksort($sorted);
+    if (isset($sorted['expire_utc'])) {
+        $sorted['expire_utc'] = (string) $sorted['expire_utc'];
+    }
+    if (isset($sorted['tx_urls'])) {
+        $sorted['tx_urls'] = html_entity_decode((string) $sorted['tx_urls'], ENT_QUOTES | ENT_HTML5);
+    }
+    $candidates[] = serialize($sorted);
+    /* برای وقتی که کلیدها از قبل مرتب‌اند و بدنه serialize نشده باشد */
+    $candidates[] = json_encode($sorted, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+
+    foreach ($candidates as $payload) {
+        foreach (['sha1', 'sha256'] as $algo) {
+            if (hash_equals(hash_hmac($algo, $payload, $secret), $given)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/** IPN پلیسیو — بدنه فقط «تلنگر» است؛ وضعیت نهایی از API خوانده می‌شود */
 function pay_plisio_webhook(array $fields, string $rawBody, string $secret): array
 {
     if ($secret === '') {
         return ['ok' => false, 'code' => 500, 'text' => 'not configured'];
     }
-    $given = (string) ($fields['verify_hash'] ?? '');
-    if ($given === '') {
-        return ['ok' => false, 'code' => 400, 'text' => 'missing verify_hash'];
-    }
-    $clean = $fields;
-    unset($clean['verify_hash']);
-    ksort($clean);
-    if (isset($clean['expire_utc'])) {
-        $clean['expire_utc'] = (string) $clean['expire_utc'];
-    }
-    if (isset($clean['tx_urls'])) {
-        $clean['tx_urls'] = html_entity_decode((string) $clean['tx_urls']);
-    }
-    $variants = [
-        serialize($clean),                                   // تمپلیت رسمی PHP
-        json_encode($clean, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
-        trim($rawBody),
-    ];
-    $valid = false;
-    foreach ($variants as $payload) {
-        foreach (['sha1', 'sha256'] as $algo) {
-            if (hash_equals(hash_hmac($algo, $payload, $secret), $given)) {
-                $valid = true;
-                break 2;
-            }
-        }
-    }
-    if (!$valid) {
+    if (!plisio_verify_hash($fields, $rawBody, $secret)) {
         return ['ok' => false, 'code' => 403, 'text' => 'invalid verify_hash'];
     }
-    $orderRef = (string) ($fields['order_number'] ?? '');
-    $txnId = (string) ($fields['txn_id'] ?? '');
+    $orderRef = trim((string) ($fields['order_number'] ?? ''));
+    $txnId = trim((string) ($fields['txn_id'] ?? ''));
     $payment = $txnId !== '' ? pay_find_by_authority($txnId) : null;
     if ($payment === null && $orderRef !== '') {
         $order = DB::one('SELECT * FROM orders WHERE ref=?', [$orderRef]);
@@ -2407,7 +2542,9 @@ function pay_plisio_webhook(array $fields, string $rawBody, string $secret): arr
     if ($payment === null) {
         return ['ok' => false, 'code' => 404, 'text' => 'order not found'];
     }
-    /* باز هم وضعیت را از API می‌خوانیم؛ بدنه فقط «تلنگر» است */
+    if ((string) $payment['status'] === 'paid') {
+        return ['ok' => true, 'code' => 200, 'text' => 'paid'];
+    }
     $result = pay_plisio_status($payment);
     return ['ok' => (bool) ($result['ok'] ?? false), 'code' => 200,
             'text' => (string) ($result['state'] ?? 'waiting')];

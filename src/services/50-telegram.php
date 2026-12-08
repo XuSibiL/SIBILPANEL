@@ -853,9 +853,11 @@ function kb_ensure_back(?array $rows): ?array
     if ($menuCount >= 5) {
         return $rows;   // منوی اصلی صفحهٔ اول است و دکمهٔ «⚙️ پنل مدیریت» باید همان بماند
     }
-    /* بخش از روی صفحهٔ جاری تعیین می‌شود، نه از وجود یک دکمهٔ «ad:» در
-       صفحه — همین باعث می‌شد بازگشت از صفحهٔ خرید به پنل مدیریت بپرد. */
-    $scope = $GLOBALS['panel_nav_scope'] ?? ($isAdmin ? 'ad' : 'user');
+    /* بخش از روی دکمه‌های همین صفحه تعیین می‌شود؛ دکمهٔ «⚙️ پنل مدیریت»
+       (ad:home) در صفحهٔ کاربران نادیده گرفته می‌شود تا بازگشت از صفحهٔ
+       خرید به پنل مدیریت نپرد و بازگشتِ صفحهٔ مدیریت هم داخل بخش کاربر
+       نیفتد. */
+    $scope = kb_page_scope($rows);
     $backData = $scope === 'ad' ? 'nav:back:ad' : 'nav:back';
 
     /* هر دکمه‌ای که به «خانه» می‌رفت، حالا فقط یک قدم عقب می‌رود */
@@ -880,6 +882,35 @@ function kb_ensure_back(?array $rows): ?array
 
 
 /**
+ * بخشِ یک صفحه (کاربر یا پنل مدیریت) از روی دکمه‌های خودش.
+ *
+ * اشکال قبلی: بخش از متغیر سراسریِ آخرین کال‌بک خوانده می‌شد؛ اگر آخرین
+ * کال‌بک کاربر مربوط به بخش دیگری بود، دکمهٔ «بازگشت» صفحهٔ مدیریت به
+ * پشتهٔ کاربر وصل می‌شد و کاربر از کارت یک کاربر، داخل «بخش پرداخت»
+ * می‌افتاد. تنها دکمهٔ «⚙️ پنل مدیریت» (ad:home) در صفحهٔ کاربران حساب
+ * نمی‌شود؛ هر دکمهٔ ad: دیگری یعنی صفحه، صفحهٔ مدیریت است.
+ */
+function kb_page_scope(array $rows): string
+{
+    foreach ($rows as $row) {
+        if (!is_array($row)) {
+            continue;
+        }
+        foreach ($row as $button) {
+            if (!is_array($button)) {
+                continue;
+            }
+            $data = (string) ($button['callback_data'] ?? '');
+            if (str_starts_with($data, 'ad:') && $data !== 'ad:home') {
+                return 'ad';
+            }
+        }
+    }
+    $scope = (string) ($GLOBALS['panel_nav_scope'] ?? '');
+    return $scope === 'ad' ? 'ad' : 'user';
+}
+
+/**
  * استانداردسازی همهٔ دکمه‌های بازگشت در سرتاسر ربات.
  * قانون: متن دکمه فقط «🔙 بازگشت» است و کارش رفتن به یک قدم قبل
  * (پشتهٔ ناوبری) — نه پرش به یک بخش نامربوط.
@@ -892,7 +923,12 @@ function kb_back_normalize(array $button): array
         return $button;
     }
     $data = (string) ($button['callback_data'] ?? '');
-    $scope = (string) ($GLOBALS['panel_nav_scope'] ?? '');
+    /* بخش همان بخشِ صفحه‌ای است که این دکمه روی آن نشسته (kb_clean آن را
+       یک بار برای کل صفحه حساب می‌کند) */
+    $scope = (string) ($GLOBALS['kb_clean_scope'] ?? '');
+    if ($scope === '') {
+        $scope = (string) ($GLOBALS['panel_nav_scope'] ?? '');
+    }
     if ($scope === '') {
         $scope = str_starts_with($data, 'ad:') ? 'ad' : 'user';
     }
@@ -928,6 +964,8 @@ function kb_clean(?array $rows): ?array
     }
     $seen = [];
     $out = [];
+    /* بخش صفحه یک بار برای همهٔ دکمه‌های همین صفحه حساب می‌شود */
+    $GLOBALS['kb_clean_scope'] = kb_page_scope($rows);
     foreach ($rows as $row) {
         $cleanRow = [];
         foreach ($row as $button) {

@@ -60,6 +60,20 @@ function handle_callback_inner(array $cb): void
         $scope = str_ends_with($data, ':ad') ? 'ad' : 'user';
         $prev = nav_back($uid, $scope);
         if ($prev === '') {
+            /* پشتهٔ همین بخش خالی است: به خانهٔ همان بخش برمی‌گردیم، نه به
+               خانهٔ بخش دیگر (بازگشت از پنل مدیریت نباید کاربر را به
+               صفحهٔ خرید/پرداخت ببرد). */
+            if ($scope === 'ad') {
+                $GLOBALS['panel_nav_skip'] = true;
+                try {
+                    handle_callback_inner(['id' => $cbId, 'from' => $cb['from'] ?? ['id' => $uid],
+                        'message' => $cb['message'] ?? ['message_id' => $messageId,
+                            'chat' => ['id' => $chatId, 'type' => 'private']], 'data' => 'ad:home']);
+                } finally {
+                    $GLOBALS['panel_nav_skip'] = false;
+                }
+                return;
+            }
             show_home($chatId, $messageId, $uid);
             return;
         }
