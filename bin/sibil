@@ -26,16 +26,23 @@ PANEL="${PANEL_HOME}"
 CLI_BRAND="SIBIL PANEL"
 # نسخه از خودِ ربات خوانده می‌شود؛ هیچ عددی در این اسکریپت هاردکد نیست
 detect_version() {
-    local v=""
-    for f in "$PANEL_HOME/VERSION" "$(dirname "${BASH_SOURCE[0]:-$0}")/VERSION"; do
+    local v="" root
+    root="$(dirname "${BASH_SOURCE[0]:-$0}")"
+    # در یک چک‌اوت مخزن، این اسکریپت داخل bin/ است و VERSION یک پله بالاتر است؛
+    # بدون این مسیر، CLI نسخه را v0.0.0 نشان می‌داد.
+    for f in "$PANEL_HOME/VERSION" "$root/VERSION" "$root/../VERSION"; do
         [[ -f "$f" ]] && { v="$(tr -d ' \r\n' <"$f")"; break; }
     done
     if [[ -z "$v" && -f "$PANEL_HOME/sibil.php" ]]; then
         v="$(grep -m1 "const PANEL_VERSION" "$PANEL_HOME/sibil.php" 2>/dev/null \
             | sed "s/.*'\(.*\)'.*/\1/")"
     fi
-    if [[ -z "$v" && -f "$(dirname "${BASH_SOURCE[0]:-$0}")/sibil.php" ]]; then
-        v="$(grep -m1 "const PANEL_VERSION" "$(dirname "${BASH_SOURCE[0]:-$0}")/sibil.php" \
+    if [[ -z "$v" && -f "$root/sibil.php" ]]; then
+        v="$(grep -m1 "const PANEL_VERSION" "$root/sibil.php" 2>/dev/null \
+             | sed "s/.*'\(.*\)'.*/\1/")"
+    fi
+    if [[ -z "$v" && -f "$root/../sibil.php" ]]; then
+        v="$(grep -m1 "const PANEL_VERSION" "$root/../sibil.php" 2>/dev/null \
              | sed "s/.*'\(.*\)'.*/\1/")"
     fi
     printf '%s' "${v:-0.0.0}"
@@ -2021,9 +2028,12 @@ cmd_help() {
     say "  ${B}Data and support${R}"
     say "    ${B}backup${R}           create a database snapshot"
     say "    ${B}import <file>${R}    validate, safety-copy and restore a database"
+    say "    ${B}restore <file>${R}   restore a snapshot taken by backup"
     say "    ${B}migrate${R}          run compatible database migrations"
     say "    ${B}dashboard${R} / ${B}status${R} / ${B}doctor${R} / ${B}web${R} / ${B}logs${R}"
-    say "    ${B}config${R} / ${B}deps${R} / ${B}fix${R} / ${B}check${R}"
+    say "    ${B}config${R} / ${B}deps${R} / ${B}fix${R} / ${B}check${R} / ${B}update-check${R}"
+    say "    ${B}menu${R}             open the interactive dashboard"
+    say "    ${B}version${R} / ${B}help${R}   print the version / this text"
     say ""
     say "  Safety: uninstall and proxy cleanup only remove files with explicit Sibil"
     say "  ownership proof; unrelated server resources are preserved."

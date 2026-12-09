@@ -46,10 +46,23 @@ foreach ($manifest as $rel) {
 $out = implode('', $parts);
 $target = $root . '/sibil.php';
 
+/* نسخهٔ فایل VERSION و ثابت PANEL_VERSION باید یکی باشند؛ وگرنه ربات نسخهٔ
+   اشتباه گزارش می‌کند و بررسی به‌روزرسانی هم گمراه می‌شود (3.18.19 در برابر
+   3.18.21 در همین مخزن رخ داده بود). این بررسی در هر دو حالت اجرا می‌شود. */
+$versionFile = is_file($root . '/VERSION') ? trim((string) file_get_contents($root . '/VERSION')) : '';
+if (preg_match("/const PANEL_VERSION\\s*=\\s*'([^']+)'/", $out, $vm) !== 1) {
+    fwrite(STDERR, "VERSION-MISMATCH: PANEL_VERSION constant not found\n");
+    exit(1);
+}
+if ($versionFile !== '' && $vm[1] !== $versionFile) {
+    fwrite(STDERR, "VERSION-MISMATCH: VERSION={$versionFile} but PANEL_VERSION={$vm[1]}\n");
+    exit(1);
+}
+
 if (in_array('--check', $argv ?? [], true)) {
     $current = is_file($target) ? (string) file_get_contents($target) : '';
     if ($current === $out) {
-        echo "OK: sibil.php matches src/\n";
+        echo "OK: sibil.php matches src/ (version {$vm[1]})\n";
         exit(0);
     }
     fwrite(STDERR, "DIFF: sibil.php does not match src/ (run: php build/assemble.php)\n");

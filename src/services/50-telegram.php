@@ -717,6 +717,125 @@ function nav_scope(string $data): string
     return str_starts_with($data, 'ad:') ? 'ad' : 'user';
 }
 
+/**
+ * callbackهایی که یک «کار» انجام می‌دهند، نه یک «صفحه» را نشان می‌دهند.
+ * این‌ها هرگز در تاریخچهٔ بازگشت ذخیره نمی‌شوند؛ وگرنه دکمهٔ بازگشت همان کار را
+ * دوباره اجرا می‌کند (مثلاً فاکتور پرداختِ منقضی یا ساخت سفارش تست).
+ */
+function nav_is_action(string $data): bool
+{
+    if ($data === '') {
+        return false;
+    }
+    foreach (['inv:', 'pay:', 'trial:go:', 'buy:go:', 'buyu:go:', 'uname:', 'fj:',
+                 'wallet:top:', 'cancel'] as $prefix) {
+        if ($data === $prefix || str_starts_with($data, $prefix)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** بخشِ هر صفحه: «بازگشت» فقط داخل همان بخش حرکت می‌کند */
+function nav_section(string $data): string
+{
+    if ($data === '' || $data === 'home' || $data === 'nav:back') {
+        return 'main';
+    }
+    $head = explode(':', $data, 2)[0];
+    switch ($head) {
+        case 'menu':
+            $sub = explode(':', $data, 3)[1] ?? '';
+            return in_array($sub, ['buy', 'trial', 'panels', 'wallet'], true) ? $sub : 'other';
+        case 'buy':
+        case 'buyu':
+        case 'cats':
+        case 'cat':
+        case 'prod':
+        case 'products':
+        case 'psearch':
+            return 'buy';
+        case 'trial':
+            return 'trial';
+        case 'panels':
+        case 'panel':
+        case 'pn':
+        case 'slots':
+            return 'panels';
+        case 'wallet':
+        case 'orders':
+        case 'track':
+        case 'ref':
+            return 'wallet';
+        case 'kyc':
+            return 'kyc';
+        case 'help':
+        case 'support':
+            return 'help';
+        case 'ad':
+            return 'ad';
+    }
+    return 'other';
+}
+
+/** صفحهٔ خانهٔ همان بخش (یک قدم بالاتر از صفحهٔ جاری) */
+function nav_section_home(string $data): string
+{
+    switch (nav_section($data)) {
+        case 'buy':
+            return 'menu:buy';
+        case 'trial':
+            return 'menu:trial';
+        case 'panels':
+            return 'menu:panels';
+        case 'wallet':
+            return 'menu:wallet';
+        case 'kyc':
+            return 'kyc:home';
+        case 'help':
+            return 'help:home';
+        case 'ad':
+            return 'ad:home';
+        default:
+            return 'home';
+    }
+}
+
+/** صفحهٔ جاری (آخرین صفحهٔ پشته) بدون برداشتن چیزی از تاریخچه */
+function nav_current(int $uid, string $scope = 'user'): string
+{
+    $stack = nav_get($uid, $scope);
+    return $stack === [] ? '' : (string) end($stack);
+}
+
+/**
+ * مقصد دکمهٔ «بازگشت» — یک‌جا و قابل تست.
+ *
+ * قواعد:
+ *  ۱) از صفحه‌های «کار» (فاکتور، درگاه، ساخت سفارش) رد می‌شود؛ بازگشت نباید
+ *     آن‌ها را دوباره اجرا کند.
+ *  ۲) اگر صفحهٔ قبلی از بخش دیگری باشد (مثلاً کاربر قبلاً «تست پنل» رفته و
+ *     حالا در «خرید پنل» است) به آن بخش نمی‌پرد؛ یک قدم بالاتر در بخشِ جاری
+ *     می‌رود، و اگر خودش خانهٔ بخش بود، به منوی اصلی.
+ *  ۳) در پنل مدیریت (scope=ad) رفتار قبلی حفظ می‌شود.
+ *
+ * خروجی: callback مقصد، یا رشتهٔ خالی یعنی «تاریخچه تمام شد».
+ */
+function nav_back_target(int $uid, string $scope = 'user'): string
+{
+    $current = nav_current($uid, $scope);
+    $prev = nav_back($uid, $scope);
+    $guard = 0;
+    while ($prev !== '' && nav_is_action($prev) && $guard++ < 12) {
+        $prev = nav_back($uid, $scope);
+    }
+    if ($scope !== 'ad' && $prev !== '' && nav_section($prev) !== nav_section($current)) {
+        $sectionHome = nav_section_home($current);
+        $prev = ($sectionHome === '' || $sectionHome === $current) ? 'home' : $sectionHome;
+    }
+    return $prev;
+}
+
 /** تاریخچهٔ هر بخش جداست: خرید/پنل‌ها یک تاریخچه، پنل مدیریت تاریخچهٔ خودش */
 function nav_state(int $uid): array
 {
@@ -778,6 +897,10 @@ function nav_push(int $uid, string $data): void
         if (str_starts_with($data, $skip) || $data === $skip) {
             return;
         }
+    }
+    /* «کار»ها صفحه نیستند: بازگشت نباید فاکتور/پرداخت/ساخت سفارش را دوباره اجرا کند */
+    if (nav_is_action($data)) {
+        return;
     }
     $scope = nav_scope($data);
     if (($scope === 'user' && $data === 'home') || ($scope === 'ad' && $data === 'ad:home')) {

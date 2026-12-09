@@ -672,7 +672,8 @@ function screen_gateways(int|string $chat, ?int $messageId, array $order, ?strin
         || (string) $fresh['status'] !== 'pending') {
         Tg::show($chat, $messageId, '⌛️ <b>مهلت پرداخت تمام شد</b>' . "\n\n"
             . 'این فاکتور دیگر برای پرداخت باز نیست. یک سفارش تازه بسازید.',
-            [[btn('« خانه', 'home', null, 'danger')]]);
+            [[btn('🛒 خرید پنل', 'menu:buy', null, 'success')],
+             [btn('« خانه', 'home', null, 'danger')]]);
         return;
     }
     $order = $fresh;

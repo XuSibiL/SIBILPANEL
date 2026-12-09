@@ -361,9 +361,48 @@ function cli_serve(array $argv): int
     return (int) $code;
 }
 
+/** راهنمای کامل خط فرمان — هر گزینه‌ای که cli_main می‌شناسد باید همین‌جا باشد */
+function cli_usage(): void
+{
+    echo 'panel-service ' . PANEL_VERSION . "\n\n"
+        . "usage: php sibil.php [option]\n\n"
+        . "  --poll [sec]        run the bot (long polling); 0 = forever\n"
+        . "  --once              process pending updates and exit\n"
+        . "  --serve             run the payment callback web server\n"
+        . "  --pay-poll          settle/expire online payments once\n"
+        . "  --sibilpay-hook ID  run one SibilPay webhook job by payment id\n"
+        . "  --sibilpay-worker   SibilPay worker loop tick (hooks + polling)\n"
+        . "  --wallet-worker     wallet lifecycle worker tick\n"
+        . "  --meter             run the usage/hourly billing pass once\n"
+        . "  --report [--post]   daily report text (optionally to the report group)\n"
+        . "  --topics            create the missing report topics in the group\n"
+        . "  --backup            send one backup to the backup group and delete it\n"
+        . "  --broadcast         run the background broadcast job until it ends\n"
+        . "  --sync-bot          read and store the bot username (getMe)\n"
+        . "  --commands          publish the bot command list to Telegram\n"
+        . "  --check             health check: config, db, panels\n"
+        . "  --selftest          offline self test of the core helpers\n"
+        . "  --migrate           create/upgrade the database\n"
+        . "  --dump <path>       write a consistent copy of the database file\n"
+        . "  --stamp             print a Jalali timestamp for backup names\n"
+        . "  --test-update       dry-run one update (no telegram calls)\n"
+        . "  --version           print version\n"
+        . "  --help              this text\n";
+}
+
 function cli_main(array $argv): int
 {
     $command = $argv[1] ?? '';
+    /* نسخه و راهنما به دیتابیس و تنظیمات کاری ندارند: روی نصب نیمه‌کاره هم
+       باید جواب بدهند (قبلاً همین‌جا db_bootstrap خطا می‌داد). */
+    if ($command === '--version' || $command === '-v') {
+        echo 'panel-service ' . PANEL_VERSION . "\n";
+        return 0;
+    }
+    if ($command === '' || $command === '--help' || $command === '-h' || $command === 'help') {
+        cli_usage();
+        return 0;
+    }
     load_env();
     db_bootstrap();
     settings_bootstrap();
@@ -465,8 +504,8 @@ function cli_main(array $argv): int
         case '--once':
             $updates = Tg::getUpdates(0);
             handle_updates_batch($updates);
-        wallet_worker_kick();
-        pay_sibil_kick();
+            wallet_worker_kick();
+            pay_sibil_kick();
             return 0;
         case '--test-update':
             Tg::$dry = true;
@@ -475,7 +514,6 @@ function cli_main(array $argv): int
                 'text' => '/start']]);
             echo json_encode(Tg::$outbox, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT) . "\n";
             return 0;
-        case '':
         case '--dump':
             /* خروجی اتمی دیتابیس برای بکاپ CLI: sibil.php --dump /path/out.db */
             $target = (string) ($argv[2] ?? '');
@@ -500,22 +538,7 @@ function cli_main(array $argv): int
             return 0;
         case '--help':
         case '-h':
-            echo 'panel-service ' . PANEL_VERSION . "\n\n"
-                . "usage: php sibil.php [option]\n\n"
-                . "  --poll [sec]     run the bot (long polling); 0 = forever\n"
-                . "  --serve          run the payment callback web server\n"
-                . "  --pay-poll       check unpaid online payments once\n"
-                . "  --once           process pending updates and exit\n"
-                . "  --check          health check: config, db, panels\n"
-                . "  --meter          run the usage/hourly billing pass once\n"
-                . "  --report [--post] daily report text (optionally to the report group)\n"
-                . "  --backup         send one backup to the backup group and delete it\n"
-                . "  --sync-bot       read and store the bot username (getMe)\n"
-                . "  --broadcast      run the background broadcast job until it ends\n"
-                . "  --topics         create the missing report topics in the group\n"
-                . "  --migrate        create/upgrade the database\n"
-                . "  --test-update    dry-run one update (no telegram calls)\n"
-                . "  --version        print version\n";
+            cli_usage();
             return 0;
         default:
             fwrite(STDERR, "unknown option: $command\n");
