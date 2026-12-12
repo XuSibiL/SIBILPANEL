@@ -156,5 +156,69 @@ okha(($back['state'] ?? '') !== 'retired:hourly-engine',
     'per-minute meter comes back with the single off switch');
 set_put('unlimited_hour_mode', 'on');
 
+echo "\n== v3.23.0: prepaid is charged before the wallet ==\n";
+$prepaidPanelId = ha_panel($uid, 'prepaid991', 750);
+DB::exec('UPDATE panels SET pg_panel_id=?, panel_admin_id=1 WHERE id=?', [$pgId, $prepaidPanelId]);
+$prepaidPanel = DB::one('SELECT * FROM panels WHERE id=?', [$prepaidPanelId]);
+set_put('report_chat', '-1001234567890');
+set_put('report_topics', json_encode(['usage' => 55]));
+$pw = hourly_window_start(now_ts()) - 7200;
+hourly_seen_mark($prepaidPanelId, 31, 'prepaid-a', $pw, $pw + 60);
+hourly_seen_mark($prepaidPanelId, 32, 'prepaid-b', $pw, $pw + 90);
+$prepaidUsers = static fn(string $admin): array => [
+    ['id' => 31, 'username' => 'prepaid-a', 'status' => 'active', 'expire' => 0,
+        'data_limit' => 0, 'used_traffic' => 0, 'hwid_count' => 1],
+    ['id' => 32, 'username' => 'prepaid-b', 'status' => 'active', 'expire' => 0,
+        'data_limit' => 0, 'used_traffic' => 0, 'hwid_count' => 1],
+];
+DB::exec('UPDATE panels SET prepaid_left=? WHERE id=?', [5000, $prepaidPanelId]);
+$balanceBefore = balance_of($uid);
+Tg::$outbox = [];
+$p1 = hourly_close_window($prepaidPanel, $pw, $pw + 3700, $prepaidUsers);
+okha(($p1['state'] ?? '') === 'settled', 'prepaid window settled');
+okha((int) $p1['amount'] === 1500, 'prepaid window amount = 2 x 750');
+okha((int) $p1['prepaid_amount'] === 1500, 'whole amount drawn from prepaid');
+okha((int) $p1['wallet_amount'] === 0, 'wallet untouched while prepaid covers it');
+okha(balance_of($uid) === $balanceBefore, 'wallet balance unchanged with prepaid');
+okha((int) DB::val('SELECT prepaid_left FROM panels WHERE id=?', [$prepaidPanelId], -1) === 3500,
+    'prepaid_left reduced to 3500');
+okha((int) DB::val('SELECT prepaid_amount FROM unlimited_hour_settlements WHERE id=?',
+    [(int) $p1['settlement_id']], -1) === 1500, 'settlement records the prepaid share');
+$prepaidReport = '';
+foreach (Tg::$outbox as $o) {
+    if (str_contains((string) ($o[1]['text'] ?? ''), 'از پول پیش‌پرداخت کسر شد')) {
+        $prepaidReport = (string) $o[1]['text'];
+    }
+}
+okha($prepaidReport !== '', 'prepaid draw is reported to the reports group');
+okha(str_contains($prepaidReport, 'باقی‌ماندهٔ پیش‌پرداخت'), 'report shows the remaining prepaid');
+
+echo "\n== v3.23.0: wallet covers only what prepaid cannot ==\n";
+$pw2 = $pw + 3600;
+hourly_seen_mark($prepaidPanelId, 41, 'prepaid-c', $pw2, $pw2 + 60);
+hourly_seen_mark($prepaidPanelId, 42, 'prepaid-d', $pw2, $pw2 + 90);
+hourly_seen_mark($prepaidPanelId, 43, 'prepaid-e', $pw2, $pw2 + 120);
+$threeUsers = static fn(string $admin): array => [
+    ['id' => 41, 'username' => 'prepaid-c', 'status' => 'active', 'expire' => 0,
+        'data_limit' => 0, 'used_traffic' => 0, 'hwid_count' => 1],
+    ['id' => 42, 'username' => 'prepaid-d', 'status' => 'active', 'expire' => 0,
+        'data_limit' => 0, 'used_traffic' => 0, 'hwid_count' => 1],
+    ['id' => 43, 'username' => 'prepaid-e', 'status' => 'active', 'expire' => 0,
+        'data_limit' => 0, 'used_traffic' => 0, 'hwid_count' => 1],
+];
+DB::exec('UPDATE panels SET prepaid_left=? WHERE id=?', [1000, $prepaidPanelId]);
+$balanceBefore = balance_of($uid);
+$p2 = hourly_close_window($prepaidPanel, $pw2, $pw2 + 3700, $threeUsers);
+okha(($p2['state'] ?? '') === 'settled', 'split window settled');
+okha((int) $p2['amount'] === 2250, 'split window amount = 3 x 750');
+okha((int) $p2['prepaid_amount'] === 1000, 'prepaid gave its whole 1000');
+okha((int) $p2['wallet_amount'] === 1250, 'wallet paid the remaining 1250');
+okha(balance_of($uid) === $balanceBefore - 1250, 'wallet debited exactly the remainder');
+okha((int) DB::val('SELECT prepaid_left FROM panels WHERE id=?', [$prepaidPanelId], -1) === 0,
+    'prepaid_left is now zero');
+$lastTx = DB::one("SELECT * FROM wallet_tx WHERE tg_id=? AND kind='unlimited-hourly' ORDER BY rowid DESC LIMIT 1",
+    [$uid]);
+okha($lastTx !== null && (int) $lastTx['amount'] === -1250, 'wallet ledger records only the remainder');
+
 echo "\n$pass passed, $fail failed\n";
 exit($fail === 0 ? 0 : 1);

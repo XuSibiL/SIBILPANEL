@@ -315,10 +315,12 @@ function wiz_finish(int $uid, array $data): void
             /* No fixed hourly/capacity rent exists in v3.18.7 online-time sales. */
             $fixedHourly = 0;
             $deviceLimit = max(0, (int) ($values['device_limit'] ?? 0));
-            $minUsers = (int) ($values['min_users'] ?? 0);
+            /* «حداقل تعداد کاربر» حذف شد — پایین‌ترین تعداد را خود خریدار انتخاب می‌کند. */
+            $minUsers = 1;
             $minBalance = (int) ($values['min_balance'] ?? 0);
-            if ($perUser <= 0 || $minUsers < 1 || $minUsers > UNLIMITED_USERS_MAX || $minBalance < 0) {
-                Tg::send($uid, '❌ نرخ ساعتی هر کاربرِ آنلاین باید بیشتر از صفر باشد؛ حداقل کاربر و حداقل موجودی هم باید معتبر باشند.',
+            $prepaid = max(0, (int) ($values['prepaid_amount'] ?? 0));
+            if ($perUser < 0 || $minBalance < 0 || $prepaid < 0) {
+                Tg::send($uid, '❌ قیمت ساعتی نمی‌تواند منفی باشد (۰ یعنی پنل رایگان)؛ حداقل موجودی و پیش‌پرداخت هم نمی‌توانند منفی باشند.',
                     [[btn('➕ محصول نامحدود', 'ad:cat:' . $catId . ':new:unlimited', null, 'success')]]);
                 return;
             }
@@ -338,22 +340,26 @@ function wiz_finish(int $uid, array $data): void
             $productId = DB::exec('INSERT INTO products(name, emoji, note, category, category_id, '
                 . 'role_id, group_ids, max_users, device_limit, days, data_cap_gb, per_gb_price, '
                 . 'hourly_price, min_balance, renew_price, slots_needed, panel_prefix, trial, '
-                . 'active, created_at, panel_id, sale_type, per_user_price, min_users, unlimited_billing_mode) '
-                . 'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                . 'active, created_at, panel_id, sale_type, per_user_price, min_users, unlimited_billing_mode, '
+                . 'prepaid_amount) '
+                . 'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 [trim((string) $values['name']), $values['emoji'] ?: '♾️', mb_substr($tagline, 0, 180),
                  'v2ray', $catId, $roleId, '[]', 0, $deviceLimit, 0, 0, 0, $fixedHourly,
                  $minBalance, 0, 1, '', 0, 1, now_ts(), (int) $panelRow['id'],
-                 PRODUCT_SALE_UNLIMITED_USERS, $perUser, $minUsers, UNLIMITED_BILLING_HOURLY]);
+                 PRODUCT_SALE_UNLIMITED_USERS, $perUser, $minUsers, UNLIMITED_BILLING_HOURLY, $prepaid]);
             $text = '✅ محصول نامحدود ساعتی #' . $productId . " ساخته شد.\n\n"
                 . ($values['emoji'] ?: '♾️') . ' <b>' . e((string) $values['name']) . "</b>\n"
                 . '🔌 پنل: ' . e((string) $panelRow['name']) . "\n"
                 . '🎭 نقش: ' . e($roleName !== '' ? $roleName : (string) $roleId) . "\n"
-                . '💵 نرخ هر کاربرِ آنلاین / ساعت: <b>' . money($perUser) . "</b>\n"
+                . ($perUser > 0
+                    ? '⏱ قیمت ساعتی پنل: <b>' . money($perUser) . " برای هر کاربرِ آنلاین</b>\n"
+                    : "⏱ قیمت ساعتی پنل: <b>رایگان</b> ✅\n")
+                . ($prepaid > 0
+                    ? '💳 پیش‌پرداخت پنل: <b>' . money($prepaid) . "</b>\n" : '')
                 . ($tagline !== '' ? '🧩 توضیح: ' . e($tagline) . "\n" : '')
                 . '📱 دستگاه هر کاربر: <b>' . fa_digits($deviceLimit) . "</b>\n"
-                . '👥 حداقل تعداد کاربر: <b>' . fa_digits($minUsers) . "</b>\n"
                 . '💰 حداقل موجودی برای خرید: <b>' . money($minBalance) . "</b>\n\n"
-                . "پرداخت مصرفی است؛ فقط دقیقه‌های اتصال زنده ثبت می‌شود و صورتحساب هر ساعت یک‌جا از کیف پول کم می‌شود.\n"
+                . "پرداخت مصرفی است؛ فقط ساعت‌های اتصال زنده ثبت می‌شود — اول از پیش‌پرداخت، بعد از کیف پول.\n"
                 . UNLIMITED_ROLE_GUIDE;
             Tg::send($uid, $text, [
                 [btn('👁 پیش‌نمایش محصول', 'ad:prod:' . $productId)],
@@ -379,13 +385,13 @@ function wiz_finish(int $uid, array $data): void
                 return;
             }
             $value = $values['value'];
-            if ($field === 'peruser' && (int) $value <= 0) {
-                Tg::send($uid, '❌ قیمت هر کاربر باید بیشتر از صفر باشد.',
+            if ($field === 'peruser' && (int) $value < 0) {
+                Tg::send($uid, '❌ قیمت نمی‌تواند منفی باشد. (۰ = پنل رایگان)',
                     [[btn('« محصول', 'ad:prod:' . $productId, null, 'danger')]]);
                 return;
             }
-            if ($field === 'minusers' && ((int) $value < 1 || (int) $value > UNLIMITED_USERS_MAX)) {
-                Tg::send($uid, '❌ حداقل تعداد کاربر باید بین ۱ تا ' . fa_digits(UNLIMITED_USERS_MAX) . ' باشد.',
+            if ($field === 'prepaid' && ((int) $value < 0 || (int) $value > 100000000)) {
+                Tg::send($uid, '❌ مبلغ پیش‌پرداخت باید بین ۰ تا ۱۰۰٬۰۰۰٬۰۰۰ تومان باشد. (۰ = بدون پیش‌پرداخت)',
                     [[btn('« محصول', 'ad:prod:' . $productId, null, 'danger')]]);
                 return;
             }

@@ -235,7 +235,7 @@ function hourly_close_window(array $panel, int $window, ?int $at = null,
     $panelId = (int) ($panel['id'] ?? 0);
     $out = ['state' => 'skip', 'panel_id' => $panelId, 'window_at' => $window, 'users' => 0,
         'online' => 0, 'charged_users' => 0, 'amount' => 0, 'hourly_price' => hourly_rate($panel),
-        'settlement_id' => 0, 'error' => ''];
+        'settlement_id' => 0, 'prepaid_amount' => 0, 'wallet_amount' => 0, 'error' => ''];
 
     $existing = DB::one('SELECT * FROM unlimited_hour_settlements WHERE panel_id=? AND window_at=?',
         [$panelId, $window]);
@@ -348,38 +348,79 @@ function hourly_close_window(array $panel, int $window, ?int $at = null,
         return $out;
     }
 
-    /* ۳) کسر اتمی از کیف پول مالک پنل */
-    $charged = db_tx(static function () use ($panel, $panelId, $window, $settlementId, $amount, $at): bool {
+    /* ۳) کسر اتمی: اول از پیش‌پرداختِ همین پنل، بعد از کیف پول مالک.
+          هر دو حرکت داخل یک تراکنش‌اند؛ یا کامل انجام می‌شود یا هیچ‌کدام.
+          اگر پیش‌پرداخت کافی باشد، کیف پول دست نمی‌خورد. */
+    $charged = db_tx(static function () use ($panel, $panelId, $settlementId, $amount, $at): array {
         $tgId = (int) $panel['tg_id'];
+        $prepaidLeft = max(0, (int) DB::val('SELECT prepaid_left FROM panels WHERE id=?',
+            [$panelId], 0));
+        $fromPrepaid = min($prepaidLeft, $amount);
+        $fromWallet = $amount - $fromPrepaid;
         $balance = balance_of($tgId);
-        if ($balance < $amount) {
-            return false;
+        if ($fromWallet > $balance) {
+            return ['ok' => false, 'prepaid' => 0, 'wallet' => 0];   // موجودی ناکافی؛ بعداً تلاش می‌شود
         }
-        $changed = DB::update('UPDATE users SET balance=balance-? WHERE tg_id=? AND balance>=?',
-            [$amount, $tgId, $amount]);
-        if ($changed !== 1) {
-            return false;
+        if ($fromPrepaid > 0) {
+            $took = DB::update('UPDATE panels SET prepaid_left=prepaid_left-? '
+                . 'WHERE id=? AND prepaid_left>=?', [$fromPrepaid, $panelId, $fromPrepaid]);
+            if ($took !== 1) {
+                throw new RuntimeException('hourly prepaid draw raced with another settlement');
+            }
         }
-        $moved = DB::update("UPDATE unlimited_hour_settlements SET status='settled', settled_at=? "
-            . "WHERE id=? AND status<>'settled'", [$at, $settlementId]);
+        if ($fromWallet > 0) {
+            $changed = DB::update('UPDATE users SET balance=balance-? WHERE tg_id=? AND balance>=?',
+                [$fromWallet, $tgId, $fromWallet]);
+            if ($changed !== 1) {
+                throw new RuntimeException('hourly wallet debit raced');
+            }
+            DB::exec('INSERT INTO wallet_tx(tg_id, amount, kind, ref, note, balance, created_at) '
+                . 'VALUES(?,?,?,?,?,?,?)',
+                [$tgId, -$fromWallet, 'unlimited-hourly', (string) $settlementId,
+                 $fromPrepaid > 0
+                    ? 'کسر ساعتی — مابه‌التفاوت پس از پیش‌پرداخت'
+                    : 'کسر ساعتی کاربران فعال پنل نامحدود',
+                 $balance - $fromWallet, $at]);
+        }
+        $moved = DB::update("UPDATE unlimited_hour_settlements SET status='settled', settled_at=?, "
+            . "prepaid_amount=?, wallet_amount=? WHERE id=? AND status<>'settled'",
+            [$at, $fromPrepaid, $fromWallet, $settlementId]);
         if ($moved !== 1) {
             throw new RuntimeException('hourly settlement changed during charge');
         }
-        $newBalance = $balance - $amount;
-        DB::exec('INSERT INTO wallet_tx(tg_id, amount, kind, ref, note, balance, created_at) '
-            . 'VALUES(?,?,?,?,?,?,?)', [$tgId, -$amount, 'unlimited-hourly', (string) $settlementId,
-            'کسر ساعتی کاربران فعال پنل نامحدود', $newBalance, $at]);
         DB::exec('INSERT INTO usage_charges(panel_id, tg_id, bytes, hours, amount, kind, created_at) '
             . 'VALUES(?,?,?,?,?,?,?)', [$panelId, $tgId, 0, 0, $amount, 'unlimited-hourly', $at]);
         DB::exec('UPDATE panels SET spent_total=spent_total+?, last_meter_at=? WHERE id=?',
             [$amount, $at, $panelId]);
-        return true;
+        return ['ok' => true, 'prepaid' => $fromPrepaid, 'wallet' => $fromWallet];
     });
-    if ($charged !== true) {
+    if (!is_array($charged) || empty($charged['ok'])) {
         $out['state'] = 'pending';   // موجودی کافی نبود؛ در اجرای بعدی دوباره تلاش می‌شود
         return $out;
     }
+    $out['prepaid_amount'] = (int) $charged['prepaid'];
+    $out['wallet_amount']  = (int) $charged['wallet'];
     $out['state'] = 'settled';
+
+    /* گزارش کسر از پیش‌پرداخت — خواستهٔ مالک: هر بار که از پول پیش‌پرداخت کم شد،
+       یک پیام در گروه گزارشات نوشته شود و مبلغش مشخص باشد. */
+    if ($out['prepaid_amount'] > 0) {
+        $owner = user_get((int) $panel['tg_id']);
+        $leftNow = max(0, (int) DB::val('SELECT prepaid_left FROM panels WHERE id=?',
+            [$panelId], 0));
+        post_report('💳 <b>از پول پیش‌پرداخت کسر شد</b>' . "\n"
+            . '👤 مالک پنل: <code>' . (int) $panel['tg_id'] . '</code>'
+            . (isset($owner['name']) && (string) $owner['name'] !== ''
+                ? ' — ' . e(mb_substr((string) $owner['name'], 0, 22)) : '') . "\n"
+            . '📦 پنل: <code>' . e((string) ($panel['panel_username'] ?? ('#' . $panelId))) . "</code>\n"
+            . '🕒 پنجرهٔ ساعت: ' . jdate($window) . "\n"
+            . '💵 کسر از پیش‌پرداخت: <b>' . money($out['prepaid_amount']) . "</b>\n"
+            . '💰 کسر از کیف پول: ' . ($out['wallet_amount'] > 0
+                ? money($out['wallet_amount']) : 'ندارد') . "\n"
+            . '🧾 باقی‌ماندهٔ پیش‌پرداخت: <b>' . money($leftNow) . '</b>'
+            . ($leftNow <= 0 ? "\n⚠️ پیش‌پرداخت این پنل تمام شد؛ از این پس همهٔ مصرف از کیف پول کسر می‌شود." : ''),
+            'usage');
+    }
 
     return $out;
 }

@@ -21,7 +21,7 @@
 
 declare(strict_types=1);
 
-const PANEL_VERSION = '3.22.0';
+const PANEL_VERSION = '3.23.0';
 const IRAN_OFFSET   = 3.5 * 3600;
 const DAY           = 86400;
 
@@ -723,6 +723,8 @@ CREATE TABLE IF NOT EXISTS products (
     per_gb_price   INTEGER NOT NULL DEFAULT 0,
     hourly_price   INTEGER NOT NULL DEFAULT 0,
     min_balance    INTEGER NOT NULL DEFAULT 0,
+    /* پیش‌پرداخت اولیهٔ پنل (تومان) — 0 = بدون پیش‌پرداخت */
+    prepaid_amount INTEGER NOT NULL DEFAULT 0,
     renew_price    INTEGER NOT NULL DEFAULT 0,
     slots_needed   INTEGER NOT NULL DEFAULT 1,
     panel_prefix   TEXT    NOT NULL DEFAULT '',
@@ -777,7 +779,9 @@ CREATE TABLE IF NOT EXISTS panels (
     last_users      INTEGER NOT NULL DEFAULT 0,
     last_synced_at  INTEGER NOT NULL DEFAULT 0,
     billing_start_at INTEGER NOT NULL DEFAULT 0,
-    prepaid_amount  INTEGER NOT NULL DEFAULT 0
+    prepaid_amount  INTEGER NOT NULL DEFAULT 0,
+    /* باقی‌ماندهٔ پیش‌پرداخت؛ اول از این کم می‌شود، بعد از کیف پول */
+    prepaid_left    INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS pg_panels (
@@ -1027,6 +1031,8 @@ CREATE TABLE IF NOT EXISTS unlimited_hour_settlements (
     hourly_price  INTEGER NOT NULL DEFAULT 0,
     amount        INTEGER NOT NULL DEFAULT 0,
     status        TEXT    NOT NULL DEFAULT 'pending',
+    prepaid_amount INTEGER NOT NULL DEFAULT 0,
+    wallet_amount  INTEGER NOT NULL DEFAULT 0,
     created_at    INTEGER NOT NULL DEFAULT 0,
     settled_at    INTEGER NOT NULL DEFAULT 0,
     reported_at   INTEGER NOT NULL DEFAULT 0
@@ -1180,6 +1186,7 @@ function db_bootstrap(): void
                         'sale_type' => "TEXT NOT NULL DEFAULT 'metered'",
                         'per_user_price' => 'INTEGER NOT NULL DEFAULT 0',
                         'min_users' => 'INTEGER NOT NULL DEFAULT 1',
+                        'prepaid_amount' => 'INTEGER NOT NULL DEFAULT 0',
                         'unlimited_billing_mode' => "TEXT NOT NULL DEFAULT 'legacy'"],
         'pg_panels' => ['category_id' => 'INTEGER', 'api_key' => 'TEXT',
                         'dashboard_path' => "TEXT NOT NULL DEFAULT '/dashboard/'"],
@@ -1187,6 +1194,8 @@ function db_bootstrap(): void
                         'days' => 'INTEGER DEFAULT 30', 'hours' => 'INTEGER DEFAULT 0',
                         'created_at' => 'INTEGER DEFAULT 0',
                         'max_users' => 'INTEGER DEFAULT 0'],
+        'unlimited_hour_settlements' => ['prepaid_amount' => 'INTEGER NOT NULL DEFAULT 0',
+                        'wallet_amount' => 'INTEGER NOT NULL DEFAULT 0'],
         'receipts'  => ['card_chat' => 'TEXT', 'card_msg' => 'INTEGER DEFAULT 0'],
         'users'     => ['kyc_level' => 'INTEGER DEFAULT 0', 'kyc_phone' => 'TEXT',
                         'phone' => 'TEXT',
@@ -1198,6 +1207,7 @@ function db_bootstrap(): void
         'panels'    => ['pg_panel_id' => 'INTEGER', 'user_cap' => 'INTEGER DEFAULT 0',
                         'billing_start_at' => 'INTEGER DEFAULT 0',
                         'prepaid_amount' => 'INTEGER DEFAULT 0',
+                        'prepaid_left' => 'INTEGER NOT NULL DEFAULT 0',
                         'is_trial' => 'INTEGER DEFAULT 0',
                         'is_unlimited' => 'INTEGER DEFAULT 0',
                         'unlimited_user_price' => 'INTEGER NOT NULL DEFAULT 0',
@@ -3964,9 +3974,13 @@ function panel_unlimited_user_price(array $panel): int
     return max(0, (int) ($panel['unlimited_user_price'] ?? 0));
 }
 
+/**
+ * v3.23.0: «حداقل تعداد کاربر» دیگر اعمال نمی‌شود؛ پنل‌های فروخته‌شدهٔ قبلی هم
+ * بدون سقف/کف شارژ می‌شوند. مقدار ستون فقط برای سازگاری خوانده می‌شود.
+ */
 function panel_unlimited_min_users(array $panel): int
 {
-    return max(1, (int) ($panel['unlimited_min_users'] ?? 1));
+    return 1;
 }
 
 /**
@@ -3996,15 +4010,21 @@ function panel_unlimited_user_count_check(array $panel, int $count): array
     if (!panel_is_unlimited($panel)) {
         return [false, 'این پنل از نوع نامحدود نیست.'];
     }
-    $min = panel_unlimited_min_users($panel);
-    if ($count < $min) {
-        return [false, 'حداقل تعداد قابل افزودن <b>' . fa_digits($min) . '</b> کاربر است.'];
+    /* v3.23.0: «حداقل تعداد کاربر» حذف شد؛ فقط عدد مثبت لازم است. */
+    if ($count < 1) {
+        return [false, 'تعداد کاربر باید دست‌کم <b>۱</b> باشد.'];
     }
     $price = panel_unlimited_user_price($panel);
-    if ($count > UNLIMITED_USERS_MAX || $price <= 0 || $count > intdiv(PHP_INT_MAX, $price)) {
+    if ($count > UNLIMITED_USERS_MAX || $price < 0 || ($price > 0 && $count > intdiv(PHP_INT_MAX, $price))) {
         return [false, 'تعداد کاربر یا قیمت ذخیره‌شدهٔ این پنل معتبر نیست؛ با پشتیبانی تماس بگیرید.'];
     }
     return [true, ''];
+}
+
+/** پیش‌پرداختِ تعریف‌شده در خود محصول (۰ = این محصول پیش‌پرداخت ندارد). */
+function product_prepaid_amount(array $product): int
+{
+    return max(0, (int) ($product['prepaid_amount'] ?? 0));
 }
 
 function unlimited_user_price(array $product): int
@@ -4012,9 +4032,14 @@ function unlimited_user_price(array $product): int
     return max(0, (int) ($product['per_user_price'] ?? 0));
 }
 
+/**
+ * از نسخهٔ 3.23.0 «حداقل تعداد کاربر» حذف شده است: خریدار از ۱ کاربر به بالا
+ * هر تعدادی که بخواهد انتخاب می‌کند. مقدار قدیمیِ ستون فقط برای سازگاری
+ * دیتابیس نگه داشته می‌شود و دیگر در فروش اثری ندارد.
+ */
 function unlimited_min_users(array $product): int
 {
-    return max(1, (int) ($product['min_users'] ?? 1));
+    return 1;
 }
 
 /** اعتبارسنجی واحد برای خرید نخست و شارژ کاربر؛ شمارش فارسی هم با to_int پشتیبانی می‌شود. */
@@ -4023,17 +4048,16 @@ function unlimited_user_count_check(array $product, int $count): array
     if (!product_is_unlimited($product)) {
         return [false, 'این محصول از نوع پنل نامحدود نیست.'];
     }
-    $min = unlimited_min_users($product);
-    if ($count < $min) {
-        return [false, 'حداقل تعداد قابل سفارش برای این پنل <b>' . fa_digits($min)
-            . '</b> کاربر است.'];
+    if ($count < 1) {
+        return [false, 'تعداد کاربر باید دست‌کم <b>۱</b> باشد.'];
     }
     if ($count > UNLIMITED_USERS_MAX) {
         return [false, 'تعداد کاربر بسیار بزرگ است؛ حداکثر مجاز <b>'
             . fa_digits(UNLIMITED_USERS_MAX) . '</b> است.'];
     }
+    /* ۰ مجاز است: «قیمت ساعتی ۰» یعنی پنل رایگان (v3.23.0). */
     $price = unlimited_user_price($product);
-    if ($price <= 0 || $count > intdiv(PHP_INT_MAX, $price)) {
+    if ($price < 0 || ($price > 0 && $count > intdiv(PHP_INT_MAX, $price))) {
         return [false, 'قیمت هر کاربر این محصول معتبر نیست؛ با پشتیبانی تماس بگیرید.'];
     }
     return [true, ''];
@@ -4088,7 +4112,7 @@ function unlimited_billing_next_due(int $panelId): int
 function product_update(int $id, string $column, mixed $value): void
 {
     $allowed = ['name', 'emoji', 'note', 'hourly_price', 'per_gb_price', 'per_user_price', 'min_users',
-                'min_balance', 'max_users', 'extra_block_size', 'extra_block_price',
+                'prepaid_amount', 'min_balance', 'max_users', 'extra_block_size', 'extra_block_price',
                 'device_limit', 'days', 'data_cap_gb', 'slots_needed', 'renew_price',
                 'panel_prefix', 'role_id', 'panel_id', 'active', 'trial'];
     if (!in_array($column, $allowed, true)) {
@@ -4781,21 +4805,57 @@ final class PgPanel
         if ($adminUsername === '') {
             throw new PanelError('sold panel username is empty');
         }
-        $data = $this->request('GET', '/api/users', null, [
-            'admin'  => $adminUsername,
-            'online' => 'true',
-            'limit'  => max(1, min(1000, $limit)),
-            'offset' => 0,
-        ]);
-        $users = $data['users'] ?? null;
-        if (!is_array($users)) {
-            throw new PanelError('unexpected online users response');
-        }
+        /* v3.23.0 — صفحه‌بندی کامل: قبلاً فقط صفحهٔ اول خوانده می‌شد و اگر پنل
+           بیشتر از ۱۰۰۰ کاربرِ آنلاین داشت، بقیه «آفلاین» فرض می‌شدند و پول
+           نمی‌دادند. حالا مثل فهرست کامل، همهٔ صفحه‌ها خوانده و بر اساس id
+           یکتا می‌شوند. */
+        $pageSize = max(1, min(1000, $limit));
+        $offset = 0;
         $out = [];
-        foreach ($users as $user) {
-            if (is_array($user)) {
-                $out[] = $user;
+        $seen = [];
+        $finished = false;
+        for ($page = 0; $page < 100; $page++) {      // سقف ایمنی: ۱۰۰٬۰۰۰ کاربر آنلاین
+            $data = $this->request('GET', '/api/users', null, [
+                'admin'  => $adminUsername,
+                'online' => 'true',
+                'limit'  => $pageSize,
+                'offset' => $offset,
+            ]);
+            $users = $data['users'] ?? null;
+            if (!is_array($users)) {
+                throw new PanelError('unexpected online users response');
             }
+            if ($users === []) {
+                $finished = true;
+                break;
+            }
+            $fresh = 0;
+            foreach ($users as $user) {
+                if (!is_array($user)) {
+                    continue;
+                }
+                $id = (int) ($user['id'] ?? 0);
+                if ($id > 0 && isset($seen[$id])) {
+                    continue;
+                }
+                if ($id > 0) {
+                    $seen[$id] = true;
+                }
+                $out[] = $user;
+                $fresh++;
+            }
+            if ($fresh === 0) {
+                throw new PanelError('online users pagination did not advance');
+            }
+            $offset += count($users);
+            if (count($users) < $pageSize) {
+                $finished = true;
+                break;
+            }
+        }
+        if (!$finished) {
+            log_line('warning', 'online users pagination hit its safety limit',
+                ['admin' => $adminUsername, 'read' => count($out)]);
         }
         return $out;
     }
@@ -4856,7 +4916,12 @@ final class PgPanel
                 $fresh++;
             }
             if ($fresh === 0) {
-                throw new PanelError('users pagination did not advance');
+                /* صفحهٔ تکراری (لیست وسط خواندن جابه‌جا شده) — به‌جای متوقف‌کردن
+                   کل اسنپ‌شات، همان دادهٔ معتبر تا اینجا برگردانده می‌شود. */
+                log_line('warning', 'users pagination did not advance',
+                    ['admin' => $adminUsername, 'offset' => $offset]);
+                $finished = true;
+                break;
             }
             $offset += count($users);
             if (($total !== null && $offset >= $total) || count($users) < $limit) {
@@ -4867,8 +4932,13 @@ final class PgPanel
         if (!$finished) {
             throw new PanelError('users pagination exceeded its safety limit');
         }
+        /* v3.23.0 — اگر کاربری وسط صفحه‌بندی روی پنل حذف/ساخته شود، total اعلام‌شده
+           با واقعیت جابه‌جا می‌شود. قبلاً این اختلاف کل بسته‌شدن ساعت را با خطا
+           متوقف می‌کرد؛ حالا فقط هشدار ثبت می‌شود و همان فهرستِ معتبر کسر می‌شود
+           (کاربرِ کمتر خوانده‌شده پول نمی‌دهد، پس کسی دو بار جریمه نمی‌شود). */
         if ($total !== null && count($all) < $total) {
-            throw new PanelError('users list ended before its advertised total');
+            log_line('warning', 'users list ended before its advertised total',
+                ['admin' => $adminUsername, 'read' => count($all), 'total' => $total]);
         }
         return $all;
     }
@@ -5558,13 +5628,15 @@ function home_text(int $uid): string
     $user = user_get($uid);
     $name = e((string) ($user['name'] ?? 'دوست عزیز'));
     [$free, $bought, $used] = slots_total($uid);
-    return "👋 سلام <b>{$name}</b>\n\n"
-        . 'به <b>' . e(bot_name()) . "</b> خوش آمدید.\n"
-        . "پنل‌های خود را اینجا بسازید و مدیریت کنید؛\n"
-        . "پرداخت فقط بر اساس میزان مصرف است.\n\n"
-        . '🧩 اسلات: ' . fa_digits($free + $bought) . ' | مصرف‌شده: ' . fa_digits($used) . "\n"
-        . '💰 موجودی: <b>' . money(balance_of($uid)) . "</b>\n"
-        . '🪪 شناسهٔ شما: <code>' . $uid . '</code>';
+    return "👋 سلام <b>{$name}</b>\n"
+        . '➖➖➖➖➖➖➖➖' . "\n"
+        . 'به <b>' . e(bot_name()) . " خوش آمدید 🌟\n"
+        . 'اینجا پنلت را می‌سازی و مدیریت می‌کنی؛ تنها بابت چیزی که مصرف می‌کنی پرداخت می‌کنی — نه یک ریال بیشتر.' . "\n"
+        . '➖➖➖➖➖➖➖➖' . "\n"
+        . '🧩 اسلات آزاد: <b>' . fa_digits($free + $bought) . '</b> · مصرف‌شده: ' . fa_digits($used) . "\n"
+        . '💰 موجودی کیف پول: <b>' . money(balance_of($uid)) . "</b>\n"
+        . '🪪 شناسهٔ شما: <code>' . $uid . '</code>' . "\n\n"
+        . '<i>از دکمه‌های پایین شروع کن 👇</i>';
 }
 
 /*
@@ -5717,23 +5789,39 @@ function hourly_unlimited_product_detail_text(array $product): string
     if ($tagline !== '') {
         $title .= ' { ' . e($tagline) . ' }';
     }
-    $minUsers = unlimited_min_users($product);
     $devices = max(0, (int) ($product['device_limit'] ?? 0));
-    $perUser = unlimited_user_price($product);
+    $perUser = unlimited_user_price($product);          // ۰ = پنل رایگان
+    $prepaid = product_prepaid_amount($product);
+    $minBal = max(0, (int) ($product['min_balance'] ?? 0));
     $monthly = unlimited_monthly_user_equivalent($product);
 
-    return $title . "\n\n"
+    return $title . "\n"
+        . '➖➖➖➖➖➖➖➖' . "\n"
         . '🌐 ترافیک: <b>نامحدود ♾️</b>' . "\n"
-        . '👤 تعداد کاربر: از <b>' . fa_digits($minUsers) . '</b> کاربر (به انتخاب خودت)' . "\n"
+        . '👤 تعداد کاربر: <b>هر تعدادی که بخواهی</b> — بدون سقف' . "\n"
         . '📱 دستگاه هر کاربر: <b>' . fa_digits($devices) . "</b> دستگاه\n"
         . '⏳ اعتبار پنل: <b>بدون انقضا ♾️</b>' . "\n"
-        . '💵 نرخ هر کاربرِ آنلاین: <b>' . toman_short($perUser) . "</b> در ساعت\n"
-        . '💰 حداقل موجودی کیف پول برای خرید: <b>'
-            . money(max(0, (int) ($product['min_balance'] ?? 0))) . "</b>\n"
-        . '📅 معادل ماهانهٔ یک کاربرِ همیشه‌آنلاین: <b>' . toman_short($monthly) . "</b>\n\n"
-        . '🔋 <b>پرداخت به‌صورت مصرفی (pay-and-go):</b> هیچ پیش‌پرداخت یا اجارهٔ ظرفیت ندارد؛ '
-        . 'ربات فقط وقتی اتصال زندهٔ یک کاربر را از node پاسارگارد تأیید کند، همان دقیقه را ثبت می‌کند. '
-        . 'زمان آفلاین هیچ هزینه‌ای ندارد و صورتحساب هر ساعت یک‌جا از کیف پول کم می‌شود.';
+        . '➖➖➖➖➖➖➖➖' . "\n"
+        . ($perUser > 0
+            ? '⏱ قیمت ساعتی پنل: <b>' . toman_short($perUser) . "</b> برای هر کاربرِ آنلاین\n"
+            : '⏱ قیمت ساعتی پنل: <b>رایگان</b> ✅' . "\n")
+        . ($prepaid > 0
+            ? '💳 پیش‌پرداخت پنل: <b>' . toman_short($prepaid) . "</b>\n"
+            : '💳 پیش‌پرداخت پنل: <b>ندارد</b>' . "\n")
+        . ($minBal > 0
+            ? '💰 حداقل موجودی کیف پول: <b>' . money($minBal) . "</b>\n" : '')
+        . ($perUser > 0
+            ? '📅 معادل ماهانهٔ یک کاربرِ همیشه‌آنلاین: <b>' . toman_short($monthly) . "</b>\n"
+            : '')
+        . "\n"
+        . ($perUser > 0
+            ? ('🔋 <b>پرداخت به‌اندازهٔ مصرف:</b> اجارهٔ ظرفیت نداری؛ ربات فقط وقتی اتصال زندهٔ یک کاربر را '
+                . 'از node پاسارگارد تأیید کند همان ساعت را حساب می‌کند. زمان آفلاین هزینه ندارد.\n'
+                . ($prepaid > 0
+                    ? '💳 اول از <b>پیش‌پرداخت پنل</b> کم می‌شود؛ تا وقتی پیش‌پرداخت باقی است کیف پولت دست نمی‌خورد.'
+                        . ' هر بار کسر، گزارشش در گروه گزارشات ثبت می‌شود.'
+                    : '💳 مصرف مستقیم از کیف پول کسر می‌شود.'))
+            : ('🎁 <b>این پنل رایگان است:</b> هیچ نرخ ساعتی روی آن تعریف نشده و بابت مصرف هم چیزی از کیف پولت کم نمی‌شود.'));
 }
 
 function product_detail_text(array $product): string
@@ -5746,7 +5834,7 @@ function product_detail_text(array $product): string
         return $product['emoji'] . ' <b>' . e((string) $product['name']) . "</b>\n\n"
             . '♾️ <b>پنل نامحدود</b>' . "\n"
             . '💵 قیمت هر کاربر: <b>' . money(unlimited_user_price($product)) . "</b>\n"
-            . '👥 حداقل تعداد کاربر در هر سفارش: <b>' . fa_digits(unlimited_min_users($product)) . "</b>\n"
+            . '👥 تعداد کاربر: <b>هر تعدادی که بخواهی</b> — بدون سقف' . "\n"
             . '📱 دستگاه هر کاربر: ' . fa_digits((int) ($product['device_limit'] ?? 0)) . "\n\n"
             . 'تعداد کاربر دلخواهتان را وارد می‌کنید و مبلغ فاکتور برابر است با تعداد کاربر × قیمت هر کاربر.'
             . "\n\n" . '<i>مدت اعتبار و محدودیت واقعی دستگاه‌ها مستقیماً از تنظیمات نقش در پنل پاسارگارد اعمال می‌شود.</i>';
@@ -6064,17 +6152,24 @@ function screen_unlimited_initial_users(int|string $chat, ?int $messageId, int $
     }
     $hourly = product_is_hourly_unlimited($product);
     State::set($uid, 'unlimited_initial_users', ['product' => $productId]);
+    $perUser = unlimited_user_price($product);
+    $prepaid = product_prepaid_amount($product);
+    $minBal = max(0, (int) ($product['min_balance'] ?? 0));
     ui_show($chat, $messageId,
-        '👥 <b>تعداد کاربر دلخواه</b>' . "\n\n"
-        . 'تعداد کاربر موردنیاز را فقط به‌صورت عدد بفرستید.' . "\n"
-        . 'حداقل مجاز: <b>' . fa_digits(unlimited_min_users($product)) . '</b> کاربر' . "\n"
+        '👥 <b>چند کاربر می‌خواهی؟</b>' . "\n\n"
+        . 'فقط عدد را بفرست — هر تعدادی که بخواهی، <b>بدون سقف</b>.\n'
         . ($hourly
-            ? ('💵 نرخ هر کاربرِ آنلاین / ساعت: <b>' . money(unlimited_user_price($product)) . "</b>\n"
-                . '💰 حداقل موجودی کیف پول برای خرید: <b>'
-                    . money(max(0, (int) ($product['min_balance'] ?? 0))) . "</b>\n"
-                . '<i>فعال‌سازی ظرفیت رایگان است؛ فقط دقیقه‌های اتصال زنده ثبت و هر ساعت یک‌جا تسویه می‌شود.</i>')
-            : ('قیمت هر کاربر: <b>' . money(unlimited_user_price($product)) . '</b>'))
-        . "\n\n" . '<i>مثال: ' . fa_digits(unlimited_min_users($product)) . '</i>' . "\n"
+            ? (($perUser > 0
+                    ? '⏱ قیمت ساعتی پنل: <b>' . money($perUser) . "</b> برای هر کاربرِ آنلاین\n"
+                    : '⏱ قیمت ساعتی پنل: <b>رایگان</b> ✅' . "\n")
+                . ($prepaid > 0
+                    ? '💳 پیش‌پرداخت پنل: <b>' . money($prepaid) . "</b> — اول از همین مبلغ کم می‌شود\n"
+                    : '')
+                . ($minBal > 0
+                    ? '💰 حداقل موجودی کیف پول برای خرید: <b>' . money($minBal) . "</b>\n" : '')
+                . '<i>فعال‌سازی ظرفیت رایگان است؛ فقط ساعت‌های اتصال زنده حساب می‌شود.</i>')
+            : ('قیمت هر کاربر: <b>' . money($perUser) . '</b>'))
+        . "\n\n" . '<i>مثال: ' . fa_digits(3) . '</i>' . "\n"
         . 'برای لغو: <code>لغو</code>',
         [[btn('« بازگشت', 'buy:p:' . $productId, null, 'danger')]]);
 }
@@ -6134,8 +6229,12 @@ function start_panel_order(int $uid, int|string $chat, ?int $messageId, int $pro
             . '👥 تعداد کاربر: <b>' . fa_digits($unlimitedUsers) . "</b>\n";
         if ($hourly) {
             $breakdown .= '💵 فعال‌سازی ظرفیت: <b>رایگان</b>' . "\n"
-                . '⏱ نرخ هر کاربرِ آنلاین: ' . money(unlimited_user_price($product)) . ' / ساعت' . "\n"
-                . '<i>فقط دقیقه‌های اتصال زنده ثبت و در پایان هر ساعت یک‌جا از کیف پول کم می‌شود.</i>' . "\n";
+                . (unlimited_user_price($product) > 0
+                    ? '⏱ قیمت ساعتی پنل: ' . money(unlimited_user_price($product)) . ' برای هر کاربرِ آنلاین' . "\n"
+                    : '⏱ قیمت ساعتی پنل: <b>رایگان</b> ✅' . "\n")
+                . (product_prepaid_amount($product) > 0
+                    ? '💳 پیش‌پرداخت: ' . money(product_prepaid_amount($product)) . "\n" : '')
+                . '<i>فقط ساعت‌های اتصال زنده حساب می‌شود؛ اول از پیش‌پرداخت، بعد از کیف پول.</i>' . "\n";
         } else {
             $breakdown .= '💵 ' . fa_digits($unlimitedUsers) . ' × '
                 . money(unlimited_user_price($product)) . ' = <b>' . money($price) . "</b>\n";
@@ -7174,7 +7273,9 @@ function screen_panel_detail(int|string $chat, ?int $messageId, int $panelId): v
         if ($hourlyUnlimited) {
             $lastSettlement = DB::one('SELECT * FROM unlimited_online_settlements WHERE panel_id=? '
                 . "AND status='settled' ORDER BY hour_at DESC LIMIT 1", [(int) $panel['id']]);
-            $text .= '💵 نرخ هر کاربرِ آنلاین / ساعت: ' . money(unlimited_online_hourly_rate($panel)) . "\n"
+            $text .= unlimited_online_hourly_rate($panel) > 0
+                ? ('⏱ قیمت ساعتی پنل: ' . money(unlimited_online_hourly_rate($panel)) . " برای هر کاربرِ آنلاین\n")
+                : ('⏱ قیمت ساعتی پنل: <b>رایگان</b> ✅' . "\n")
                 . '⏱ ثبت اتصال: دقیقه‌به‌دقیقه · تسویه: هر ساعت یک گزارش تجمیعی' . "\n"
                 . '🔻 حداقل شارژ ظرفیت: ' . fa_digits(panel_unlimited_min_users($panel)) . " کاربر\n";
             if ($lastSettlement !== null) {
@@ -8129,11 +8230,14 @@ function screen_category(int|string $chat, ?int $messageId, int $catId): void
             . e($product['name']) . "</b>\n";
         if (product_is_unlimited($product)) {
             if (product_is_hourly_unlimited($product)) {
-                $text .= '   ♾️ اتصال‌محور · 👤 ' . money(unlimited_user_price($product)) . '/کاربرِ آنلاین/ساعت'
-                    . ' · 👥 حداقل ' . fa_digits(unlimited_min_users($product)) . "\n\n";
+                $text .= '   ♾️ اتصال‌محور · ⏱ قیمت ساعتی پنل: '
+                    . (unlimited_user_price($product) > 0 ? money(unlimited_user_price($product)) : 'رایگان')
+                    . (product_prepaid_amount($product) > 0
+                        ? ' · 💳 پیش‌پرداخت ' . money(product_prepaid_amount($product)) : '')
+                    . "\n\n";
             } else {
                 $text .= '   ♾️ قدیمی · 💵 هر کاربر ' . money(unlimited_user_price($product))
-                    . ' · 👥 حداقل ' . fa_digits(unlimited_min_users($product)) . "\n\n";
+                    . ' · 👥 بدون سقف' . "\n\n";
             }
         } else {
             $cap = (float) $product['data_cap_gb'] > 0
@@ -8184,8 +8288,10 @@ function screen_product_admin(int|string $chat, ?int $messageId, int $productId)
                     . '<i>ربات فقط اتصال زندهٔ node را دقیقه‌ای ثبت می‌کند؛ ظرفیت و کاربر آفلاین رایگان است و تسویه هر ساعت انجام می‌شود.</i>' . "\n")
                 : ('💵 قیمت هر کاربر: <b>' . money(unlimited_user_price($product)) . "</b>\n"
                     . '<i>این محصول/فروش‌های قبلی با مدل پیش‌پرداخت حفظ شده‌اند.</i>' . "\n"))
-            . '👥 حداقل تعداد کاربر در هر خرید/شارژ: <b>'
-                . fa_digits(unlimited_min_users($product)) . "</b>\n"
+            . '💰 پیش‌پرداخت اولیهٔ پنل: <b>'
+                . ((int) ($product['prepaid_amount'] ?? 0) > 0
+                    ? money((int) $product['prepaid_amount'])
+                    : 'ندارد (صفر)') . "</b>\n"
             . ($hourlyUnlimited
                 ? ('💰 حداقل موجودی کیف پول برای خرید: <b>'
                     . money(max(0, (int) ($product['min_balance'] ?? 0))) . "</b>\n")
@@ -8196,7 +8302,7 @@ function screen_product_admin(int|string $chat, ?int $messageId, int $productId)
             . UNLIMITED_ROLE_GUIDE;
         $rows = [
             [btn($hourlyUnlimited ? '💵 نرخ هر کاربرِ آنلاین / ساعت' : '💵 قیمت هر کاربر', "ad:pf:$productId:peruser"),
-             btn('👥 حداقل تعداد کاربر', "ad:pf:$productId:minusers")],
+             btn('💰 پیش‌پرداخت اولیه', "ad:pf:$productId:prepaid")],
             ...($hourlyUnlimited ? [[btn('💰 حداقل موجودی', "ad:pf:$productId:minbal"),
                 btn('📱 دستگاه', "ad:pf:$productId:devices")]] : [[btn('📱 دستگاه', "ad:pf:$productId:devices")]]),
             [btn('✏️ نام', "ad:pf:$productId:name"), btn('🎨 ایموجی', "ad:pf:$productId:emoji")],
@@ -8219,6 +8325,8 @@ function screen_product_admin(int|string $chat, ?int $messageId, int $productId)
         . '⏱ اجارهٔ ساعتی: <b>' . money((int) $product['hourly_price']) . "</b>\n"
         . '💵 قیمت هر گیگ: <b>' . money((int) $product['per_gb_price']) . "</b>\n"
         . '💰 حداقل موجودی: ' . money((int) $product['min_balance']) . "\n"
+        . '💳 پیش‌پرداخت اولیه: ' . ((int) ($product['prepaid_amount'] ?? 0) > 0
+            ? money((int) $product['prepaid_amount']) : 'ندارد') . "\n"
         . '👤 سقف کاربر: ' . fa_digits((int) $product['max_users']) . ' · 📱 دستگاه: '
         . fa_digits((int) $product['device_limit']) . "\n"
         . '⏳ اعتبار: ' . fa_digits((int) $product['days']) . ' روز · 📦 حجم: ' . $cap . "\n"
@@ -8252,10 +8360,11 @@ const PRODUCT_FIELDS = [
     'name'      => ['نام محصول', 'text', 'name'],
     'emoji'     => ['ایموجی', 'text', 'emoji'],
     'tagline'   => ['توضیح تکمیلی/نوع تانل (خالی = حذف)', 'text', 'note'],
-    'hourly'    => ['اجارهٔ ساعتی پنل حجمی (تومان) — 0 = بدون اجاره', 'int', 'hourly_price'],
+    'hourly'    => ['قیمت ساعتی هر کاربرِ آنلاین (تومان/ساعت) — 0 = قیمت ساعتی ندارد (رایگان)', 'int', 'hourly_price'],
     'pergb'     => ['قیمت هر گیگ مصرف (تومان)', 'int', 'per_gb_price'],
     'peruser'   => ['نرخ هر کاربرِ آنلاین پنل نامحدود (تومان در ساعت)', 'int', 'per_user_price'],
-    'minusers'  => ['حداقل تعداد کاربر پنل نامحدود', 'int', 'min_users'],
+    /* «حداقل تعداد کاربر» حذف شد: از این نسخه کاربر پایین‌ترین تعداد را خودش انتخاب می‌کند. */
+    'prepaid'   => ['مبلغ پیش‌پرداخت اولیهٔ این پنل (تومان) — 0 = بدون پیش‌پرداخت', 'int', 'prepaid_amount'],
     'minbal'    => ['حداقل موجودی کیف پول (تومان)', 'int', 'min_balance'],
     'users'     => ['سقف کاربر پنل', 'int', 'max_users'],
     'devices'   => ['تعداد دستگاه برای هر کاربر', 'int', 'device_limit'],
@@ -14908,15 +15017,20 @@ function deliver_panel_order(array $order): array
     $prepaidHours = ($isTrial || $isUnlimited) ? 0 : prepaid_hours();
     $billingStartAt = $unlimitedHourly ? 0
         : ($prepaidHours > 0 ? $now + $prepaidHours * 3600 : 0);
-    $prepaidAmount = ($isTrial || $isUnlimited) ? 0
-        : max(0, (int) ($payloadOrder['prepaid'] ?? panel_prepaid_amount($product)));
+    /* v3.23.0 — پیش‌پرداختِ پنل نامحدود ساعتی از خودِ محصول می‌آید و اول از آن
+       کسر می‌شود؛ پنلهی حجمی همان پیش‌پرداخت ساعتیِ قبلی را نگه می‌دارند. */
+    $prepaidAmount = $isTrial ? 0
+        : ($unlimitedHourly
+            ? max(0, (int) ($payloadOrder['prepaid'] ?? product_prepaid_amount($product)))
+            : ($isUnlimited ? 0
+                : max(0, (int) ($payloadOrder['prepaid'] ?? panel_prepaid_amount($product)))));
     $labelSuffix = $isTrial ? ' (تست)' : ($isUnlimited ? ' (نامحدود)' : '');
     $panelId = DB::exec('INSERT INTO panels(tg_id, product_id, panel_admin_id, panel_username, '
         . 'panel_password, label, max_users, device_limit, data_cap, expires_at, per_gb_price, '
         . 'hourly_price, min_balance, status, created_at, pg_panel_id, order_id, user_cap, is_trial, '
         . 'is_unlimited, unlimited_user_price, unlimited_min_users, unlimited_billing_mode, '
-        . 'billing_start_at, prepaid_amount, last_meter_at) '
-        . 'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        . 'billing_start_at, prepaid_amount, prepaid_left, last_meter_at) '
+        . 'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
         [$order['tg_id'], $product['id'], (int) ($created['id'] ?? 0), $username, $password,
          $product['name'] . $labelSuffix, $userCap,
          $isUnlimited ? max(0, (int) ($product['device_limit'] ?? 0)) : (int) $product['device_limit'],
@@ -14928,7 +15042,8 @@ function deliver_panel_order(array $order): array
          $isUnlimited ? 1 : 0, $isUnlimited ? $unlimitedUnit : 0,
          $isUnlimited ? $unlimitedMin : 1,
          $unlimitedHourly ? UNLIMITED_BILLING_HOURLY : UNLIMITED_BILLING_LEGACY,
-         $billingStartAt, $prepaidAmount, $billingStartAt > 0 ? $billingStartAt : $now]);
+         $billingStartAt, $prepaidAmount, $unlimitedHourly ? $prepaidAmount : 0,
+         $billingStartAt > 0 ? $billingStartAt : $now]);
     /* Do not create unlimited_billing_units here. Those v3.18.6 capacity rows
        charged purchased slots; v3.18.7 charges only a client-minute that the
        live PasarGuard node endpoint has actually observed. */
@@ -14954,6 +15069,8 @@ function deliver_panel_order(array $order): array
             : ($isUnlimited ? '♾️ <b>پنل نامحدود فروخته شد</b>' : '🛒 <b>پنل فروخته شد</b>');
         $spec = $isUnlimited
             ? ('👥 سقف کاربر: ' . fa_digits($userCap)
+                . ($unlimitedHourly && $prepaidAmount > 0
+                    ? (' · 💳 پیش‌پرداخت: ' . money($prepaidAmount)) : '')
                 . ($unlimitedHourly
                     ? (' · 💵 هر کاربرِ آنلاین/ساعت: ' . money($unlimitedUnit))
                     : (' · 💵 هر کاربر: ' . money($unlimitedUnit))))
@@ -14986,7 +15103,11 @@ function deliver_panel_order(array $order): array
     if ($isUnlimited) {
         $hourlyNote = $unlimitedHourly
             ? ('💵 نرخ هر کاربرِ آنلاین: <b>' . money($unlimitedUnit) . '</b> در ساعت. '
-                . "فقط دقیقه‌های اتصال زنده از node پاسارگارد ثبت و هر ساعت یک‌جا از کیف پول کسر می‌شود.\n")
+                . "فقط دقیقه‌های اتصال زنده از node پاسارگارد ثبت و هر ساعت یک‌جا حساب می‌شود.\n"
+                . ($prepaidAmount > 0
+                    ? ('💳 <b>پیش‌پرداخت پنل: ' . money($prepaidAmount) . "</b> — مصرف اول از همین مبلغ کم می‌شود؛ "
+                        . "تا وقتی پیش‌پرداخت باقی است کیف پولت دست نمی‌خورد و بعد از آن، مابه‌التفاوت از کیف پول کسر می‌شود.\n")
+                    : "💳 این پنل پیش‌پرداخت ندارد؛ مصرف مستقیم از کیف پول کسر می‌شود.\n"))
             : '';
         return [true, "✅ <b>پنل نامحدود شما آماده است</b>\n\n" . $nameNote
             . '🌐 آدرس پنل: ' . e($dashboard) . "\n"
@@ -15182,12 +15303,13 @@ function settle_payment(array $order, string $source = 'wallet', int $adminId = 
                minutes are billed. A pre-upgrade pending order keeps its issued
                one-hour price only so it can be delivered/reconciled safely. */
             $expectedRecharge = $payloadOnline ? 0 : $block * $unit;
+            /* v3.23.0: «حداقل تعداد کاربر» حذف شد ($min همیشه ۱) و نرخ ۰ مجاز است
+               (پنل رایگان). پس اعتبارسنجی فقط تعداد و تطابق نرخ را می‌سنجد. */
             if (!panel_is_unlimited($panel) || $payloadHourly !== $hourlyUnlimitedRecharge
-                || $block < $min || $block > UNLIMITED_USERS_MAX
-                || $unit <= 0 || $block > intdiv(PHP_INT_MAX, $unit)
-                || $expectedRecharge !== (int) $order['price']
-                || $unit !== panel_unlimited_user_price($panel)
-                || $min !== panel_unlimited_min_users($panel)) {
+                || $block < 1 || $block > UNLIMITED_USERS_MAX
+                || $unit < 0 || ($unit > 0 && $block > intdiv(PHP_INT_MAX, $unit))
+                || (!$payloadOnline && $expectedRecharge !== (int) $order['price'])
+                || $unit !== panel_unlimited_user_price($panel)) {
                 order_mark((int) $order['id'], 'failed');
                 return [false, 'اطلاعات شارژ کاربر این پنل معتبر نیست؛ با پشتیبانی تماس بگیرید.'];
             }
@@ -16012,10 +16134,12 @@ function wiz_finish(int $uid, array $data): void
             /* No fixed hourly/capacity rent exists in v3.18.7 online-time sales. */
             $fixedHourly = 0;
             $deviceLimit = max(0, (int) ($values['device_limit'] ?? 0));
-            $minUsers = (int) ($values['min_users'] ?? 0);
+            /* «حداقل تعداد کاربر» حذف شد — پایین‌ترین تعداد را خود خریدار انتخاب می‌کند. */
+            $minUsers = 1;
             $minBalance = (int) ($values['min_balance'] ?? 0);
-            if ($perUser <= 0 || $minUsers < 1 || $minUsers > UNLIMITED_USERS_MAX || $minBalance < 0) {
-                Tg::send($uid, '❌ نرخ ساعتی هر کاربرِ آنلاین باید بیشتر از صفر باشد؛ حداقل کاربر و حداقل موجودی هم باید معتبر باشند.',
+            $prepaid = max(0, (int) ($values['prepaid_amount'] ?? 0));
+            if ($perUser < 0 || $minBalance < 0 || $prepaid < 0) {
+                Tg::send($uid, '❌ قیمت ساعتی نمی‌تواند منفی باشد (۰ یعنی پنل رایگان)؛ حداقل موجودی و پیش‌پرداخت هم نمی‌توانند منفی باشند.',
                     [[btn('➕ محصول نامحدود', 'ad:cat:' . $catId . ':new:unlimited', null, 'success')]]);
                 return;
             }
@@ -16035,22 +16159,26 @@ function wiz_finish(int $uid, array $data): void
             $productId = DB::exec('INSERT INTO products(name, emoji, note, category, category_id, '
                 . 'role_id, group_ids, max_users, device_limit, days, data_cap_gb, per_gb_price, '
                 . 'hourly_price, min_balance, renew_price, slots_needed, panel_prefix, trial, '
-                . 'active, created_at, panel_id, sale_type, per_user_price, min_users, unlimited_billing_mode) '
-                . 'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                . 'active, created_at, panel_id, sale_type, per_user_price, min_users, unlimited_billing_mode, '
+                . 'prepaid_amount) '
+                . 'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 [trim((string) $values['name']), $values['emoji'] ?: '♾️', mb_substr($tagline, 0, 180),
                  'v2ray', $catId, $roleId, '[]', 0, $deviceLimit, 0, 0, 0, $fixedHourly,
                  $minBalance, 0, 1, '', 0, 1, now_ts(), (int) $panelRow['id'],
-                 PRODUCT_SALE_UNLIMITED_USERS, $perUser, $minUsers, UNLIMITED_BILLING_HOURLY]);
+                 PRODUCT_SALE_UNLIMITED_USERS, $perUser, $minUsers, UNLIMITED_BILLING_HOURLY, $prepaid]);
             $text = '✅ محصول نامحدود ساعتی #' . $productId . " ساخته شد.\n\n"
                 . ($values['emoji'] ?: '♾️') . ' <b>' . e((string) $values['name']) . "</b>\n"
                 . '🔌 پنل: ' . e((string) $panelRow['name']) . "\n"
                 . '🎭 نقش: ' . e($roleName !== '' ? $roleName : (string) $roleId) . "\n"
-                . '💵 نرخ هر کاربرِ آنلاین / ساعت: <b>' . money($perUser) . "</b>\n"
+                . ($perUser > 0
+                    ? '⏱ قیمت ساعتی پنل: <b>' . money($perUser) . " برای هر کاربرِ آنلاین</b>\n"
+                    : "⏱ قیمت ساعتی پنل: <b>رایگان</b> ✅\n")
+                . ($prepaid > 0
+                    ? '💳 پیش‌پرداخت پنل: <b>' . money($prepaid) . "</b>\n" : '')
                 . ($tagline !== '' ? '🧩 توضیح: ' . e($tagline) . "\n" : '')
                 . '📱 دستگاه هر کاربر: <b>' . fa_digits($deviceLimit) . "</b>\n"
-                . '👥 حداقل تعداد کاربر: <b>' . fa_digits($minUsers) . "</b>\n"
                 . '💰 حداقل موجودی برای خرید: <b>' . money($minBalance) . "</b>\n\n"
-                . "پرداخت مصرفی است؛ فقط دقیقه‌های اتصال زنده ثبت می‌شود و صورتحساب هر ساعت یک‌جا از کیف پول کم می‌شود.\n"
+                . "پرداخت مصرفی است؛ فقط ساعت‌های اتصال زنده ثبت می‌شود — اول از پیش‌پرداخت، بعد از کیف پول.\n"
                 . UNLIMITED_ROLE_GUIDE;
             Tg::send($uid, $text, [
                 [btn('👁 پیش‌نمایش محصول', 'ad:prod:' . $productId)],
@@ -16076,13 +16204,13 @@ function wiz_finish(int $uid, array $data): void
                 return;
             }
             $value = $values['value'];
-            if ($field === 'peruser' && (int) $value <= 0) {
-                Tg::send($uid, '❌ قیمت هر کاربر باید بیشتر از صفر باشد.',
+            if ($field === 'peruser' && (int) $value < 0) {
+                Tg::send($uid, '❌ قیمت نمی‌تواند منفی باشد. (۰ = پنل رایگان)',
                     [[btn('« محصول', 'ad:prod:' . $productId, null, 'danger')]]);
                 return;
             }
-            if ($field === 'minusers' && ((int) $value < 1 || (int) $value > UNLIMITED_USERS_MAX)) {
-                Tg::send($uid, '❌ حداقل تعداد کاربر باید بین ۱ تا ' . fa_digits(UNLIMITED_USERS_MAX) . ' باشد.',
+            if ($field === 'prepaid' && ((int) $value < 0 || (int) $value > 100000000)) {
+                Tg::send($uid, '❌ مبلغ پیش‌پرداخت باید بین ۰ تا ۱۰۰٬۰۰۰٬۰۰۰ تومان باشد. (۰ = بدون پیش‌پرداخت)',
                     [[btn('« محصول', 'ad:prod:' . $productId, null, 'danger')]]);
                 return;
             }
@@ -18344,12 +18472,17 @@ function handle_callback_inner(array $cb): void
                         step_def('role_id', 'نقش این محصول روی همین پنل را انتخاب کنید '
                             . "(فقط نقش‌های همان پنل):\n<i>اگر نقشی نمی‌بینی، «🔄 خواندن نقش‌های این پنل» را بزنید.</i>",
                             'pick', 0, '🎭 انتخاب نقش', 'roles'),
-                        step_def('per_user_price', 'نرخ هر کاربرِ آنلاین در هر ساعت (تومان) را بفرستید. فقط دقیقه‌های اتصال زنده حساب می‌شود.', 'int', 0,
-                            '💵 نرخ کاربرِ آنلاین / ساعت'),
+                        step_def('per_user_price', '⏱ <b>قیمت ساعتی پنل</b> (تومان برای هر کاربرِ آنلاین در هر ساعت)\n'
+                            . 'فقط ساعت‌هایی که کاربر واقعاً آنلاین باشد حساب می‌شود.\n'
+                            . '<i>۰ = پنل رایگان؛ در مشخصات خرید «قیمت پنل: رایگان» نوشته می‌شود.</i>',
+                            'int', 0, '⏱ قیمت ساعتی پنل'),
                         step_def('device_limit', 'تعداد دستگاه برای هر کاربر را بفرستید — محدودیت نهایی را Role پاسارگارد اعمال می‌کند.',
                             'int', 0, '📱 دستگاه هر کاربر'),
-                        step_def('min_users', 'حداقل تعداد کاربر در هر خرید یا شارژ را بفرستید.',
-                            'int', 1, '👥 حداقل تعداد کاربر'),
+                        step_def('prepaid_amount', '💳 <b>پیش‌پرداخت اولیهٔ این پنل</b> چقدر باشد؟ (تومان)\n'
+                            . 'خریدار همین مبلغ را اول می‌پردازد و مصرفِ پنل <b>اول از این پیش‌پرداخت</b> کم می‌شود؛ '
+                            . 'وقتی تمام شد، بقیه از کیف پولش کسر می‌شود.\n'
+                            . '<i>۰ = بدون پیش‌پرداخت.</i>',
+                            'int', 0, '💳 پیش‌پرداخت اولیه'),
                         step_def('min_balance', 'حداقل موجودی کیف پول برای خرید این پنل نامحدود را بفرستید (تومان) — ۰ یعنی بدون حداقل.',
                             'int', 0, '💰 حداقل موجودی برای خرید'),
                     ], ['cat_id' => $catId, 'role_page' => 1]);
@@ -18363,7 +18496,9 @@ function handle_callback_inner(array $cb): void
                     step_def('role_id', 'نقش این محصول روی همین پنل را انتخاب کنید '
                         . "(فقط نقش‌های همان پنل):\n<i>اگر نقشی نمی‌بینی، «🔄 خواندن نقش‌های این پنل» را بزنید.</i>",
                         'pick', 0, '🎭 انتخاب نقش', 'roles'),
-                    step_def('hourly_price', 'اجارهٔ ساعتی این پنل (تومان) — 0 یعنی فقط مصرف', 'int', 0),
+                    step_def('hourly_price', '⏱ <b>قیمت ساعتی هر کاربرِ آنلاین</b> (تومان در ساعت)\n'
+                        . '<i>۰ = این پنل قیمت ساعتی ندارد و در مشخصات خرید «قیمت پنل: رایگان» نوشته می‌شود.</i>',
+                        'int', 0, '⏱ قیمت ساعتی'),
                     step_def('per_gb_price', 'قیمت هر گیگ مصرف (تومان)', 'int', 5000),
                 ], ['cat_id' => $catId, 'role_page' => 1]);
                 return;
@@ -18505,7 +18640,7 @@ function handle_callback_inner(array $cb): void
                 return;
             }
             if (product_is_unlimited($product)) {
-                $unlimitedFields = ['name', 'emoji', 'peruser', 'hourly', 'minusers', 'devices'];
+                $unlimitedFields = ['name', 'emoji', 'peruser', 'hourly', 'devices', 'prepaid'];
                 /* حداقل موجودی کنترل فروش جدیدِ مدل ساعتیِ واقعی است؛ محصولات
                    نامحدود قدیمی عمداً با تنظیمات گذشته‌شان دست‌نخورده می‌مانند. */
                 if (product_is_hourly_unlimited($product)) {
@@ -23375,7 +23510,7 @@ function hourly_close_window(array $panel, int $window, ?int $at = null,
     $panelId = (int) ($panel['id'] ?? 0);
     $out = ['state' => 'skip', 'panel_id' => $panelId, 'window_at' => $window, 'users' => 0,
         'online' => 0, 'charged_users' => 0, 'amount' => 0, 'hourly_price' => hourly_rate($panel),
-        'settlement_id' => 0, 'error' => ''];
+        'settlement_id' => 0, 'prepaid_amount' => 0, 'wallet_amount' => 0, 'error' => ''];
 
     $existing = DB::one('SELECT * FROM unlimited_hour_settlements WHERE panel_id=? AND window_at=?',
         [$panelId, $window]);
@@ -23488,38 +23623,79 @@ function hourly_close_window(array $panel, int $window, ?int $at = null,
         return $out;
     }
 
-    /* ۳) کسر اتمی از کیف پول مالک پنل */
-    $charged = db_tx(static function () use ($panel, $panelId, $window, $settlementId, $amount, $at): bool {
+    /* ۳) کسر اتمی: اول از پیش‌پرداختِ همین پنل، بعد از کیف پول مالک.
+          هر دو حرکت داخل یک تراکنش‌اند؛ یا کامل انجام می‌شود یا هیچ‌کدام.
+          اگر پیش‌پرداخت کافی باشد، کیف پول دست نمی‌خورد. */
+    $charged = db_tx(static function () use ($panel, $panelId, $settlementId, $amount, $at): array {
         $tgId = (int) $panel['tg_id'];
+        $prepaidLeft = max(0, (int) DB::val('SELECT prepaid_left FROM panels WHERE id=?',
+            [$panelId], 0));
+        $fromPrepaid = min($prepaidLeft, $amount);
+        $fromWallet = $amount - $fromPrepaid;
         $balance = balance_of($tgId);
-        if ($balance < $amount) {
-            return false;
+        if ($fromWallet > $balance) {
+            return ['ok' => false, 'prepaid' => 0, 'wallet' => 0];   // موجودی ناکافی؛ بعداً تلاش می‌شود
         }
-        $changed = DB::update('UPDATE users SET balance=balance-? WHERE tg_id=? AND balance>=?',
-            [$amount, $tgId, $amount]);
-        if ($changed !== 1) {
-            return false;
+        if ($fromPrepaid > 0) {
+            $took = DB::update('UPDATE panels SET prepaid_left=prepaid_left-? '
+                . 'WHERE id=? AND prepaid_left>=?', [$fromPrepaid, $panelId, $fromPrepaid]);
+            if ($took !== 1) {
+                throw new RuntimeException('hourly prepaid draw raced with another settlement');
+            }
         }
-        $moved = DB::update("UPDATE unlimited_hour_settlements SET status='settled', settled_at=? "
-            . "WHERE id=? AND status<>'settled'", [$at, $settlementId]);
+        if ($fromWallet > 0) {
+            $changed = DB::update('UPDATE users SET balance=balance-? WHERE tg_id=? AND balance>=?',
+                [$fromWallet, $tgId, $fromWallet]);
+            if ($changed !== 1) {
+                throw new RuntimeException('hourly wallet debit raced');
+            }
+            DB::exec('INSERT INTO wallet_tx(tg_id, amount, kind, ref, note, balance, created_at) '
+                . 'VALUES(?,?,?,?,?,?,?)',
+                [$tgId, -$fromWallet, 'unlimited-hourly', (string) $settlementId,
+                 $fromPrepaid > 0
+                    ? 'کسر ساعتی — مابه‌التفاوت پس از پیش‌پرداخت'
+                    : 'کسر ساعتی کاربران فعال پنل نامحدود',
+                 $balance - $fromWallet, $at]);
+        }
+        $moved = DB::update("UPDATE unlimited_hour_settlements SET status='settled', settled_at=?, "
+            . "prepaid_amount=?, wallet_amount=? WHERE id=? AND status<>'settled'",
+            [$at, $fromPrepaid, $fromWallet, $settlementId]);
         if ($moved !== 1) {
             throw new RuntimeException('hourly settlement changed during charge');
         }
-        $newBalance = $balance - $amount;
-        DB::exec('INSERT INTO wallet_tx(tg_id, amount, kind, ref, note, balance, created_at) '
-            . 'VALUES(?,?,?,?,?,?,?)', [$tgId, -$amount, 'unlimited-hourly', (string) $settlementId,
-            'کسر ساعتی کاربران فعال پنل نامحدود', $newBalance, $at]);
         DB::exec('INSERT INTO usage_charges(panel_id, tg_id, bytes, hours, amount, kind, created_at) '
             . 'VALUES(?,?,?,?,?,?,?)', [$panelId, $tgId, 0, 0, $amount, 'unlimited-hourly', $at]);
         DB::exec('UPDATE panels SET spent_total=spent_total+?, last_meter_at=? WHERE id=?',
             [$amount, $at, $panelId]);
-        return true;
+        return ['ok' => true, 'prepaid' => $fromPrepaid, 'wallet' => $fromWallet];
     });
-    if ($charged !== true) {
+    if (!is_array($charged) || empty($charged['ok'])) {
         $out['state'] = 'pending';   // موجودی کافی نبود؛ در اجرای بعدی دوباره تلاش می‌شود
         return $out;
     }
+    $out['prepaid_amount'] = (int) $charged['prepaid'];
+    $out['wallet_amount']  = (int) $charged['wallet'];
     $out['state'] = 'settled';
+
+    /* گزارش کسر از پیش‌پرداخت — خواستهٔ مالک: هر بار که از پول پیش‌پرداخت کم شد،
+       یک پیام در گروه گزارشات نوشته شود و مبلغش مشخص باشد. */
+    if ($out['prepaid_amount'] > 0) {
+        $owner = user_get((int) $panel['tg_id']);
+        $leftNow = max(0, (int) DB::val('SELECT prepaid_left FROM panels WHERE id=?',
+            [$panelId], 0));
+        post_report('💳 <b>از پول پیش‌پرداخت کسر شد</b>' . "\n"
+            . '👤 مالک پنل: <code>' . (int) $panel['tg_id'] . '</code>'
+            . (isset($owner['name']) && (string) $owner['name'] !== ''
+                ? ' — ' . e(mb_substr((string) $owner['name'], 0, 22)) : '') . "\n"
+            . '📦 پنل: <code>' . e((string) ($panel['panel_username'] ?? ('#' . $panelId))) . "</code>\n"
+            . '🕒 پنجرهٔ ساعت: ' . jdate($window) . "\n"
+            . '💵 کسر از پیش‌پرداخت: <b>' . money($out['prepaid_amount']) . "</b>\n"
+            . '💰 کسر از کیف پول: ' . ($out['wallet_amount'] > 0
+                ? money($out['wallet_amount']) : 'ندارد') . "\n"
+            . '🧾 باقی‌ماندهٔ پیش‌پرداخت: <b>' . money($leftNow) . '</b>'
+            . ($leftNow <= 0 ? "\n⚠️ پیش‌پرداخت این پنل تمام شد؛ از این پس همهٔ مصرف از کیف پول کسر می‌شود." : ''),
+            'usage');
+    }
 
     return $out;
 }

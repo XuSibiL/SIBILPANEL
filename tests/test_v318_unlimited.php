@@ -137,8 +137,8 @@ ok318((int) DB::val('SELECT COUNT(*) FROM panels WHERE is_trial=1 AND is_unlimit
 
 callback318($uid, 'buy:users:' . $unlimitedId);
 ok318(State::get($uid)['state'] === 'unlimited_initial_users', 'initial requested-user state is saved');
-message318($uid, '۲');
-ok318(State::get($uid)['state'] === 'unlimited_initial_users', 'initial count below min is rejected and state remains');
+message318($uid, '۰');
+ok318(State::get($uid)['state'] === 'unlimited_initial_users', 'zero count is rejected and state remains');
 message318($uid, '۳');
 ok318(State::get($uid)['state'] === '', 'valid initial count advances to username choice');
 callback318($uid, 'uname:buyu:' . $unlimitedId . ':rand:3');
@@ -165,8 +165,11 @@ ok318(str_contains((string) ($detail[1]['text'] ?? ''), 'طبق تنظیمات �
     'unlimited panel says role owns validity and device limits');
 
 callback318($uid, 'pn:' . $panelId . ':users');
+message318($uid, '۰');
+ok318(State::get($uid)['state'] === 'unlimited_add_users', 'zero recharge count is rejected');
 message318($uid, '۲');
-ok318(State::get($uid)['state'] === 'unlimited_add_users', 'recharge count below sold-panel min is rejected');
+ok318(State::get($uid)['state'] === '', 'any recharge count of 1 or more is accepted (no minimum, v3.23.0)');
+callback318($uid, 'pn:' . $panelId . ':users');
 message318($uid, '۴');
 $recharge = DB::one("SELECT * FROM orders WHERE tg_id=? AND kind='users' ORDER BY id DESC LIMIT 1", [$uid]);
 $rechargePayload = json_decode((string) ($recharge['payload'] ?? '{}'), true) ?: [];

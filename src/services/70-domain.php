@@ -201,9 +201,13 @@ function panel_unlimited_user_price(array $panel): int
     return max(0, (int) ($panel['unlimited_user_price'] ?? 0));
 }
 
+/**
+ * v3.23.0: «حداقل تعداد کاربر» دیگر اعمال نمی‌شود؛ پنل‌های فروخته‌شدهٔ قبلی هم
+ * بدون سقف/کف شارژ می‌شوند. مقدار ستون فقط برای سازگاری خوانده می‌شود.
+ */
 function panel_unlimited_min_users(array $panel): int
 {
-    return max(1, (int) ($panel['unlimited_min_users'] ?? 1));
+    return 1;
 }
 
 /**
@@ -233,15 +237,21 @@ function panel_unlimited_user_count_check(array $panel, int $count): array
     if (!panel_is_unlimited($panel)) {
         return [false, 'این پنل از نوع نامحدود نیست.'];
     }
-    $min = panel_unlimited_min_users($panel);
-    if ($count < $min) {
-        return [false, 'حداقل تعداد قابل افزودن <b>' . fa_digits($min) . '</b> کاربر است.'];
+    /* v3.23.0: «حداقل تعداد کاربر» حذف شد؛ فقط عدد مثبت لازم است. */
+    if ($count < 1) {
+        return [false, 'تعداد کاربر باید دست‌کم <b>۱</b> باشد.'];
     }
     $price = panel_unlimited_user_price($panel);
-    if ($count > UNLIMITED_USERS_MAX || $price <= 0 || $count > intdiv(PHP_INT_MAX, $price)) {
+    if ($count > UNLIMITED_USERS_MAX || $price < 0 || ($price > 0 && $count > intdiv(PHP_INT_MAX, $price))) {
         return [false, 'تعداد کاربر یا قیمت ذخیره‌شدهٔ این پنل معتبر نیست؛ با پشتیبانی تماس بگیرید.'];
     }
     return [true, ''];
+}
+
+/** پیش‌پرداختِ تعریف‌شده در خود محصول (۰ = این محصول پیش‌پرداخت ندارد). */
+function product_prepaid_amount(array $product): int
+{
+    return max(0, (int) ($product['prepaid_amount'] ?? 0));
 }
 
 function unlimited_user_price(array $product): int
@@ -249,9 +259,14 @@ function unlimited_user_price(array $product): int
     return max(0, (int) ($product['per_user_price'] ?? 0));
 }
 
+/**
+ * از نسخهٔ 3.23.0 «حداقل تعداد کاربر» حذف شده است: خریدار از ۱ کاربر به بالا
+ * هر تعدادی که بخواهد انتخاب می‌کند. مقدار قدیمیِ ستون فقط برای سازگاری
+ * دیتابیس نگه داشته می‌شود و دیگر در فروش اثری ندارد.
+ */
 function unlimited_min_users(array $product): int
 {
-    return max(1, (int) ($product['min_users'] ?? 1));
+    return 1;
 }
 
 /** اعتبارسنجی واحد برای خرید نخست و شارژ کاربر؛ شمارش فارسی هم با to_int پشتیبانی می‌شود. */
@@ -260,17 +275,16 @@ function unlimited_user_count_check(array $product, int $count): array
     if (!product_is_unlimited($product)) {
         return [false, 'این محصول از نوع پنل نامحدود نیست.'];
     }
-    $min = unlimited_min_users($product);
-    if ($count < $min) {
-        return [false, 'حداقل تعداد قابل سفارش برای این پنل <b>' . fa_digits($min)
-            . '</b> کاربر است.'];
+    if ($count < 1) {
+        return [false, 'تعداد کاربر باید دست‌کم <b>۱</b> باشد.'];
     }
     if ($count > UNLIMITED_USERS_MAX) {
         return [false, 'تعداد کاربر بسیار بزرگ است؛ حداکثر مجاز <b>'
             . fa_digits(UNLIMITED_USERS_MAX) . '</b> است.'];
     }
+    /* ۰ مجاز است: «قیمت ساعتی ۰» یعنی پنل رایگان (v3.23.0). */
     $price = unlimited_user_price($product);
-    if ($price <= 0 || $count > intdiv(PHP_INT_MAX, $price)) {
+    if ($price < 0 || ($price > 0 && $count > intdiv(PHP_INT_MAX, $price))) {
         return [false, 'قیمت هر کاربر این محصول معتبر نیست؛ با پشتیبانی تماس بگیرید.'];
     }
     return [true, ''];
@@ -325,7 +339,7 @@ function unlimited_billing_next_due(int $panelId): int
 function product_update(int $id, string $column, mixed $value): void
 {
     $allowed = ['name', 'emoji', 'note', 'hourly_price', 'per_gb_price', 'per_user_price', 'min_users',
-                'min_balance', 'max_users', 'extra_block_size', 'extra_block_price',
+                'prepaid_amount', 'min_balance', 'max_users', 'extra_block_size', 'extra_block_price',
                 'device_limit', 'days', 'data_cap_gb', 'slots_needed', 'renew_price',
                 'panel_prefix', 'role_id', 'panel_id', 'active', 'trial'];
     if (!in_array($column, $allowed, true)) {

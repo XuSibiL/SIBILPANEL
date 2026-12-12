@@ -238,15 +238,20 @@ function deliver_panel_order(array $order): array
     $prepaidHours = ($isTrial || $isUnlimited) ? 0 : prepaid_hours();
     $billingStartAt = $unlimitedHourly ? 0
         : ($prepaidHours > 0 ? $now + $prepaidHours * 3600 : 0);
-    $prepaidAmount = ($isTrial || $isUnlimited) ? 0
-        : max(0, (int) ($payloadOrder['prepaid'] ?? panel_prepaid_amount($product)));
+    /* v3.23.0 — پیش‌پرداختِ پنل نامحدود ساعتی از خودِ محصول می‌آید و اول از آن
+       کسر می‌شود؛ پنلهی حجمی همان پیش‌پرداخت ساعتیِ قبلی را نگه می‌دارند. */
+    $prepaidAmount = $isTrial ? 0
+        : ($unlimitedHourly
+            ? max(0, (int) ($payloadOrder['prepaid'] ?? product_prepaid_amount($product)))
+            : ($isUnlimited ? 0
+                : max(0, (int) ($payloadOrder['prepaid'] ?? panel_prepaid_amount($product)))));
     $labelSuffix = $isTrial ? ' (تست)' : ($isUnlimited ? ' (نامحدود)' : '');
     $panelId = DB::exec('INSERT INTO panels(tg_id, product_id, panel_admin_id, panel_username, '
         . 'panel_password, label, max_users, device_limit, data_cap, expires_at, per_gb_price, '
         . 'hourly_price, min_balance, status, created_at, pg_panel_id, order_id, user_cap, is_trial, '
         . 'is_unlimited, unlimited_user_price, unlimited_min_users, unlimited_billing_mode, '
-        . 'billing_start_at, prepaid_amount, last_meter_at) '
-        . 'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        . 'billing_start_at, prepaid_amount, prepaid_left, last_meter_at) '
+        . 'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
         [$order['tg_id'], $product['id'], (int) ($created['id'] ?? 0), $username, $password,
          $product['name'] . $labelSuffix, $userCap,
          $isUnlimited ? max(0, (int) ($product['device_limit'] ?? 0)) : (int) $product['device_limit'],
@@ -258,7 +263,8 @@ function deliver_panel_order(array $order): array
          $isUnlimited ? 1 : 0, $isUnlimited ? $unlimitedUnit : 0,
          $isUnlimited ? $unlimitedMin : 1,
          $unlimitedHourly ? UNLIMITED_BILLING_HOURLY : UNLIMITED_BILLING_LEGACY,
-         $billingStartAt, $prepaidAmount, $billingStartAt > 0 ? $billingStartAt : $now]);
+         $billingStartAt, $prepaidAmount, $unlimitedHourly ? $prepaidAmount : 0,
+         $billingStartAt > 0 ? $billingStartAt : $now]);
     /* Do not create unlimited_billing_units here. Those v3.18.6 capacity rows
        charged purchased slots; v3.18.7 charges only a client-minute that the
        live PasarGuard node endpoint has actually observed. */
@@ -284,6 +290,8 @@ function deliver_panel_order(array $order): array
             : ($isUnlimited ? '♾️ <b>پنل نامحدود فروخته شد</b>' : '🛒 <b>پنل فروخته شد</b>');
         $spec = $isUnlimited
             ? ('👥 سقف کاربر: ' . fa_digits($userCap)
+                . ($unlimitedHourly && $prepaidAmount > 0
+                    ? (' · 💳 پیش‌پرداخت: ' . money($prepaidAmount)) : '')
                 . ($unlimitedHourly
                     ? (' · 💵 هر کاربرِ آنلاین/ساعت: ' . money($unlimitedUnit))
                     : (' · 💵 هر کاربر: ' . money($unlimitedUnit))))
@@ -316,7 +324,11 @@ function deliver_panel_order(array $order): array
     if ($isUnlimited) {
         $hourlyNote = $unlimitedHourly
             ? ('💵 نرخ هر کاربرِ آنلاین: <b>' . money($unlimitedUnit) . '</b> در ساعت. '
-                . "فقط دقیقه‌های اتصال زنده از node پاسارگارد ثبت و هر ساعت یک‌جا از کیف پول کسر می‌شود.\n")
+                . "فقط دقیقه‌های اتصال زنده از node پاسارگارد ثبت و هر ساعت یک‌جا حساب می‌شود.\n"
+                . ($prepaidAmount > 0
+                    ? ('💳 <b>پیش‌پرداخت پنل: ' . money($prepaidAmount) . "</b> — مصرف اول از همین مبلغ کم می‌شود؛ "
+                        . "تا وقتی پیش‌پرداخت باقی است کیف پولت دست نمی‌خورد و بعد از آن، مابه‌التفاوت از کیف پول کسر می‌شود.\n")
+                    : "💳 این پنل پیش‌پرداخت ندارد؛ مصرف مستقیم از کیف پول کسر می‌شود.\n"))
             : '';
         return [true, "✅ <b>پنل نامحدود شما آماده است</b>\n\n" . $nameNote
             . '🌐 آدرس پنل: ' . e($dashboard) . "\n"
@@ -512,12 +524,13 @@ function settle_payment(array $order, string $source = 'wallet', int $adminId = 
                minutes are billed. A pre-upgrade pending order keeps its issued
                one-hour price only so it can be delivered/reconciled safely. */
             $expectedRecharge = $payloadOnline ? 0 : $block * $unit;
+            /* v3.23.0: «حداقل تعداد کاربر» حذف شد ($min همیشه ۱) و نرخ ۰ مجاز است
+               (پنل رایگان). پس اعتبارسنجی فقط تعداد و تطابق نرخ را می‌سنجد. */
             if (!panel_is_unlimited($panel) || $payloadHourly !== $hourlyUnlimitedRecharge
-                || $block < $min || $block > UNLIMITED_USERS_MAX
-                || $unit <= 0 || $block > intdiv(PHP_INT_MAX, $unit)
-                || $expectedRecharge !== (int) $order['price']
-                || $unit !== panel_unlimited_user_price($panel)
-                || $min !== panel_unlimited_min_users($panel)) {
+                || $block < 1 || $block > UNLIMITED_USERS_MAX
+                || $unit < 0 || ($unit > 0 && $block > intdiv(PHP_INT_MAX, $unit))
+                || (!$payloadOnline && $expectedRecharge !== (int) $order['price'])
+                || $unit !== panel_unlimited_user_price($panel)) {
                 order_mark((int) $order['id'], 'failed');
                 return [false, 'اطلاعات شارژ کاربر این پنل معتبر نیست؛ با پشتیبانی تماس بگیرید.'];
             }

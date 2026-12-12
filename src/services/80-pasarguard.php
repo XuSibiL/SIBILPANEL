@@ -590,21 +590,57 @@ final class PgPanel
         if ($adminUsername === '') {
             throw new PanelError('sold panel username is empty');
         }
-        $data = $this->request('GET', '/api/users', null, [
-            'admin'  => $adminUsername,
-            'online' => 'true',
-            'limit'  => max(1, min(1000, $limit)),
-            'offset' => 0,
-        ]);
-        $users = $data['users'] ?? null;
-        if (!is_array($users)) {
-            throw new PanelError('unexpected online users response');
-        }
+        /* v3.23.0 — صفحه‌بندی کامل: قبلاً فقط صفحهٔ اول خوانده می‌شد و اگر پنل
+           بیشتر از ۱۰۰۰ کاربرِ آنلاین داشت، بقیه «آفلاین» فرض می‌شدند و پول
+           نمی‌دادند. حالا مثل فهرست کامل، همهٔ صفحه‌ها خوانده و بر اساس id
+           یکتا می‌شوند. */
+        $pageSize = max(1, min(1000, $limit));
+        $offset = 0;
         $out = [];
-        foreach ($users as $user) {
-            if (is_array($user)) {
-                $out[] = $user;
+        $seen = [];
+        $finished = false;
+        for ($page = 0; $page < 100; $page++) {      // سقف ایمنی: ۱۰۰٬۰۰۰ کاربر آنلاین
+            $data = $this->request('GET', '/api/users', null, [
+                'admin'  => $adminUsername,
+                'online' => 'true',
+                'limit'  => $pageSize,
+                'offset' => $offset,
+            ]);
+            $users = $data['users'] ?? null;
+            if (!is_array($users)) {
+                throw new PanelError('unexpected online users response');
             }
+            if ($users === []) {
+                $finished = true;
+                break;
+            }
+            $fresh = 0;
+            foreach ($users as $user) {
+                if (!is_array($user)) {
+                    continue;
+                }
+                $id = (int) ($user['id'] ?? 0);
+                if ($id > 0 && isset($seen[$id])) {
+                    continue;
+                }
+                if ($id > 0) {
+                    $seen[$id] = true;
+                }
+                $out[] = $user;
+                $fresh++;
+            }
+            if ($fresh === 0) {
+                throw new PanelError('online users pagination did not advance');
+            }
+            $offset += count($users);
+            if (count($users) < $pageSize) {
+                $finished = true;
+                break;
+            }
+        }
+        if (!$finished) {
+            log_line('warning', 'online users pagination hit its safety limit',
+                ['admin' => $adminUsername, 'read' => count($out)]);
         }
         return $out;
     }
@@ -665,7 +701,12 @@ final class PgPanel
                 $fresh++;
             }
             if ($fresh === 0) {
-                throw new PanelError('users pagination did not advance');
+                /* صفحهٔ تکراری (لیست وسط خواندن جابه‌جا شده) — به‌جای متوقف‌کردن
+                   کل اسنپ‌شات، همان دادهٔ معتبر تا اینجا برگردانده می‌شود. */
+                log_line('warning', 'users pagination did not advance',
+                    ['admin' => $adminUsername, 'offset' => $offset]);
+                $finished = true;
+                break;
             }
             $offset += count($users);
             if (($total !== null && $offset >= $total) || count($users) < $limit) {
@@ -676,8 +717,13 @@ final class PgPanel
         if (!$finished) {
             throw new PanelError('users pagination exceeded its safety limit');
         }
+        /* v3.23.0 — اگر کاربری وسط صفحه‌بندی روی پنل حذف/ساخته شود، total اعلام‌شده
+           با واقعیت جابه‌جا می‌شود. قبلاً این اختلاف کل بسته‌شدن ساعت را با خطا
+           متوقف می‌کرد؛ حالا فقط هشدار ثبت می‌شود و همان فهرستِ معتبر کسر می‌شود
+           (کاربرِ کمتر خوانده‌شده پول نمی‌دهد، پس کسی دو بار جریمه نمی‌شود). */
         if ($total !== null && count($all) < $total) {
-            throw new PanelError('users list ended before its advertised total');
+            log_line('warning', 'users list ended before its advertised total',
+                ['admin' => $adminUsername, 'read' => count($all), 'total' => $total]);
         }
         return $all;
     }

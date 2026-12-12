@@ -8,13 +8,15 @@ function home_text(int $uid): string
     $user = user_get($uid);
     $name = e((string) ($user['name'] ?? 'دوست عزیز'));
     [$free, $bought, $used] = slots_total($uid);
-    return "👋 سلام <b>{$name}</b>\n\n"
-        . 'به <b>' . e(bot_name()) . "</b> خوش آمدید.\n"
-        . "پنل‌های خود را اینجا بسازید و مدیریت کنید؛\n"
-        . "پرداخت فقط بر اساس میزان مصرف است.\n\n"
-        . '🧩 اسلات: ' . fa_digits($free + $bought) . ' | مصرف‌شده: ' . fa_digits($used) . "\n"
-        . '💰 موجودی: <b>' . money(balance_of($uid)) . "</b>\n"
-        . '🪪 شناسهٔ شما: <code>' . $uid . '</code>';
+    return "👋 سلام <b>{$name}</b>\n"
+        . '➖➖➖➖➖➖➖➖' . "\n"
+        . 'به <b>' . e(bot_name()) . " خوش آمدید 🌟\n"
+        . 'اینجا پنلت را می‌سازی و مدیریت می‌کنی؛ تنها بابت چیزی که مصرف می‌کنی پرداخت می‌کنی — نه یک ریال بیشتر.' . "\n"
+        . '➖➖➖➖➖➖➖➖' . "\n"
+        . '🧩 اسلات آزاد: <b>' . fa_digits($free + $bought) . '</b> · مصرف‌شده: ' . fa_digits($used) . "\n"
+        . '💰 موجودی کیف پول: <b>' . money(balance_of($uid)) . "</b>\n"
+        . '🪪 شناسهٔ شما: <code>' . $uid . '</code>' . "\n\n"
+        . '<i>از دکمه‌های پایین شروع کن 👇</i>';
 }
 
 /*
@@ -167,23 +169,39 @@ function hourly_unlimited_product_detail_text(array $product): string
     if ($tagline !== '') {
         $title .= ' { ' . e($tagline) . ' }';
     }
-    $minUsers = unlimited_min_users($product);
     $devices = max(0, (int) ($product['device_limit'] ?? 0));
-    $perUser = unlimited_user_price($product);
+    $perUser = unlimited_user_price($product);          // ۰ = پنل رایگان
+    $prepaid = product_prepaid_amount($product);
+    $minBal = max(0, (int) ($product['min_balance'] ?? 0));
     $monthly = unlimited_monthly_user_equivalent($product);
 
-    return $title . "\n\n"
+    return $title . "\n"
+        . '➖➖➖➖➖➖➖➖' . "\n"
         . '🌐 ترافیک: <b>نامحدود ♾️</b>' . "\n"
-        . '👤 تعداد کاربر: از <b>' . fa_digits($minUsers) . '</b> کاربر (به انتخاب خودت)' . "\n"
+        . '👤 تعداد کاربر: <b>هر تعدادی که بخواهی</b> — بدون سقف' . "\n"
         . '📱 دستگاه هر کاربر: <b>' . fa_digits($devices) . "</b> دستگاه\n"
         . '⏳ اعتبار پنل: <b>بدون انقضا ♾️</b>' . "\n"
-        . '💵 نرخ هر کاربرِ آنلاین: <b>' . toman_short($perUser) . "</b> در ساعت\n"
-        . '💰 حداقل موجودی کیف پول برای خرید: <b>'
-            . money(max(0, (int) ($product['min_balance'] ?? 0))) . "</b>\n"
-        . '📅 معادل ماهانهٔ یک کاربرِ همیشه‌آنلاین: <b>' . toman_short($monthly) . "</b>\n\n"
-        . '🔋 <b>پرداخت به‌صورت مصرفی (pay-and-go):</b> هیچ پیش‌پرداخت یا اجارهٔ ظرفیت ندارد؛ '
-        . 'ربات فقط وقتی اتصال زندهٔ یک کاربر را از node پاسارگارد تأیید کند، همان دقیقه را ثبت می‌کند. '
-        . 'زمان آفلاین هیچ هزینه‌ای ندارد و صورتحساب هر ساعت یک‌جا از کیف پول کم می‌شود.';
+        . '➖➖➖➖➖➖➖➖' . "\n"
+        . ($perUser > 0
+            ? '⏱ قیمت ساعتی پنل: <b>' . toman_short($perUser) . "</b> برای هر کاربرِ آنلاین\n"
+            : '⏱ قیمت ساعتی پنل: <b>رایگان</b> ✅' . "\n")
+        . ($prepaid > 0
+            ? '💳 پیش‌پرداخت پنل: <b>' . toman_short($prepaid) . "</b>\n"
+            : '💳 پیش‌پرداخت پنل: <b>ندارد</b>' . "\n")
+        . ($minBal > 0
+            ? '💰 حداقل موجودی کیف پول: <b>' . money($minBal) . "</b>\n" : '')
+        . ($perUser > 0
+            ? '📅 معادل ماهانهٔ یک کاربرِ همیشه‌آنلاین: <b>' . toman_short($monthly) . "</b>\n"
+            : '')
+        . "\n"
+        . ($perUser > 0
+            ? ('🔋 <b>پرداخت به‌اندازهٔ مصرف:</b> اجارهٔ ظرفیت نداری؛ ربات فقط وقتی اتصال زندهٔ یک کاربر را '
+                . 'از node پاسارگارد تأیید کند همان ساعت را حساب می‌کند. زمان آفلاین هزینه ندارد.\n'
+                . ($prepaid > 0
+                    ? '💳 اول از <b>پیش‌پرداخت پنل</b> کم می‌شود؛ تا وقتی پیش‌پرداخت باقی است کیف پولت دست نمی‌خورد.'
+                        . ' هر بار کسر، گزارشش در گروه گزارشات ثبت می‌شود.'
+                    : '💳 مصرف مستقیم از کیف پول کسر می‌شود.'))
+            : ('🎁 <b>این پنل رایگان است:</b> هیچ نرخ ساعتی روی آن تعریف نشده و بابت مصرف هم چیزی از کیف پولت کم نمی‌شود.'));
 }
 
 function product_detail_text(array $product): string
@@ -196,7 +214,7 @@ function product_detail_text(array $product): string
         return $product['emoji'] . ' <b>' . e((string) $product['name']) . "</b>\n\n"
             . '♾️ <b>پنل نامحدود</b>' . "\n"
             . '💵 قیمت هر کاربر: <b>' . money(unlimited_user_price($product)) . "</b>\n"
-            . '👥 حداقل تعداد کاربر در هر سفارش: <b>' . fa_digits(unlimited_min_users($product)) . "</b>\n"
+            . '👥 تعداد کاربر: <b>هر تعدادی که بخواهی</b> — بدون سقف' . "\n"
             . '📱 دستگاه هر کاربر: ' . fa_digits((int) ($product['device_limit'] ?? 0)) . "\n\n"
             . 'تعداد کاربر دلخواهتان را وارد می‌کنید و مبلغ فاکتور برابر است با تعداد کاربر × قیمت هر کاربر.'
             . "\n\n" . '<i>مدت اعتبار و محدودیت واقعی دستگاه‌ها مستقیماً از تنظیمات نقش در پنل پاسارگارد اعمال می‌شود.</i>';
@@ -514,17 +532,24 @@ function screen_unlimited_initial_users(int|string $chat, ?int $messageId, int $
     }
     $hourly = product_is_hourly_unlimited($product);
     State::set($uid, 'unlimited_initial_users', ['product' => $productId]);
+    $perUser = unlimited_user_price($product);
+    $prepaid = product_prepaid_amount($product);
+    $minBal = max(0, (int) ($product['min_balance'] ?? 0));
     ui_show($chat, $messageId,
-        '👥 <b>تعداد کاربر دلخواه</b>' . "\n\n"
-        . 'تعداد کاربر موردنیاز را فقط به‌صورت عدد بفرستید.' . "\n"
-        . 'حداقل مجاز: <b>' . fa_digits(unlimited_min_users($product)) . '</b> کاربر' . "\n"
+        '👥 <b>چند کاربر می‌خواهی؟</b>' . "\n\n"
+        . 'فقط عدد را بفرست — هر تعدادی که بخواهی، <b>بدون سقف</b>.\n'
         . ($hourly
-            ? ('💵 نرخ هر کاربرِ آنلاین / ساعت: <b>' . money(unlimited_user_price($product)) . "</b>\n"
-                . '💰 حداقل موجودی کیف پول برای خرید: <b>'
-                    . money(max(0, (int) ($product['min_balance'] ?? 0))) . "</b>\n"
-                . '<i>فعال‌سازی ظرفیت رایگان است؛ فقط دقیقه‌های اتصال زنده ثبت و هر ساعت یک‌جا تسویه می‌شود.</i>')
-            : ('قیمت هر کاربر: <b>' . money(unlimited_user_price($product)) . '</b>'))
-        . "\n\n" . '<i>مثال: ' . fa_digits(unlimited_min_users($product)) . '</i>' . "\n"
+            ? (($perUser > 0
+                    ? '⏱ قیمت ساعتی پنل: <b>' . money($perUser) . "</b> برای هر کاربرِ آنلاین\n"
+                    : '⏱ قیمت ساعتی پنل: <b>رایگان</b> ✅' . "\n")
+                . ($prepaid > 0
+                    ? '💳 پیش‌پرداخت پنل: <b>' . money($prepaid) . "</b> — اول از همین مبلغ کم می‌شود\n"
+                    : '')
+                . ($minBal > 0
+                    ? '💰 حداقل موجودی کیف پول برای خرید: <b>' . money($minBal) . "</b>\n" : '')
+                . '<i>فعال‌سازی ظرفیت رایگان است؛ فقط ساعت‌های اتصال زنده حساب می‌شود.</i>')
+            : ('قیمت هر کاربر: <b>' . money($perUser) . '</b>'))
+        . "\n\n" . '<i>مثال: ' . fa_digits(3) . '</i>' . "\n"
         . 'برای لغو: <code>لغو</code>',
         [[btn('« بازگشت', 'buy:p:' . $productId, null, 'danger')]]);
 }
@@ -584,8 +609,12 @@ function start_panel_order(int $uid, int|string $chat, ?int $messageId, int $pro
             . '👥 تعداد کاربر: <b>' . fa_digits($unlimitedUsers) . "</b>\n";
         if ($hourly) {
             $breakdown .= '💵 فعال‌سازی ظرفیت: <b>رایگان</b>' . "\n"
-                . '⏱ نرخ هر کاربرِ آنلاین: ' . money(unlimited_user_price($product)) . ' / ساعت' . "\n"
-                . '<i>فقط دقیقه‌های اتصال زنده ثبت و در پایان هر ساعت یک‌جا از کیف پول کم می‌شود.</i>' . "\n";
+                . (unlimited_user_price($product) > 0
+                    ? '⏱ قیمت ساعتی پنل: ' . money(unlimited_user_price($product)) . ' برای هر کاربرِ آنلاین' . "\n"
+                    : '⏱ قیمت ساعتی پنل: <b>رایگان</b> ✅' . "\n")
+                . (product_prepaid_amount($product) > 0
+                    ? '💳 پیش‌پرداخت: ' . money(product_prepaid_amount($product)) . "\n" : '')
+                . '<i>فقط ساعت‌های اتصال زنده حساب می‌شود؛ اول از پیش‌پرداخت، بعد از کیف پول.</i>' . "\n";
         } else {
             $breakdown .= '💵 ' . fa_digits($unlimitedUsers) . ' × '
                 . money(unlimited_user_price($product)) . ' = <b>' . money($price) . "</b>\n";
@@ -1624,7 +1653,9 @@ function screen_panel_detail(int|string $chat, ?int $messageId, int $panelId): v
         if ($hourlyUnlimited) {
             $lastSettlement = DB::one('SELECT * FROM unlimited_online_settlements WHERE panel_id=? '
                 . "AND status='settled' ORDER BY hour_at DESC LIMIT 1", [(int) $panel['id']]);
-            $text .= '💵 نرخ هر کاربرِ آنلاین / ساعت: ' . money(unlimited_online_hourly_rate($panel)) . "\n"
+            $text .= unlimited_online_hourly_rate($panel) > 0
+                ? ('⏱ قیمت ساعتی پنل: ' . money(unlimited_online_hourly_rate($panel)) . " برای هر کاربرِ آنلاین\n")
+                : ('⏱ قیمت ساعتی پنل: <b>رایگان</b> ✅' . "\n")
                 . '⏱ ثبت اتصال: دقیقه‌به‌دقیقه · تسویه: هر ساعت یک گزارش تجمیعی' . "\n"
                 . '🔻 حداقل شارژ ظرفیت: ' . fa_digits(panel_unlimited_min_users($panel)) . " کاربر\n";
             if ($lastSettlement !== null) {

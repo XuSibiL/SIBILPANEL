@@ -461,11 +461,14 @@ function screen_category(int|string $chat, ?int $messageId, int $catId): void
             . e($product['name']) . "</b>\n";
         if (product_is_unlimited($product)) {
             if (product_is_hourly_unlimited($product)) {
-                $text .= '   ♾️ اتصال‌محور · 👤 ' . money(unlimited_user_price($product)) . '/کاربرِ آنلاین/ساعت'
-                    . ' · 👥 حداقل ' . fa_digits(unlimited_min_users($product)) . "\n\n";
+                $text .= '   ♾️ اتصال‌محور · ⏱ قیمت ساعتی پنل: '
+                    . (unlimited_user_price($product) > 0 ? money(unlimited_user_price($product)) : 'رایگان')
+                    . (product_prepaid_amount($product) > 0
+                        ? ' · 💳 پیش‌پرداخت ' . money(product_prepaid_amount($product)) : '')
+                    . "\n\n";
             } else {
                 $text .= '   ♾️ قدیمی · 💵 هر کاربر ' . money(unlimited_user_price($product))
-                    . ' · 👥 حداقل ' . fa_digits(unlimited_min_users($product)) . "\n\n";
+                    . ' · 👥 بدون سقف' . "\n\n";
             }
         } else {
             $cap = (float) $product['data_cap_gb'] > 0
@@ -516,8 +519,10 @@ function screen_product_admin(int|string $chat, ?int $messageId, int $productId)
                     . '<i>ربات فقط اتصال زندهٔ node را دقیقه‌ای ثبت می‌کند؛ ظرفیت و کاربر آفلاین رایگان است و تسویه هر ساعت انجام می‌شود.</i>' . "\n")
                 : ('💵 قیمت هر کاربر: <b>' . money(unlimited_user_price($product)) . "</b>\n"
                     . '<i>این محصول/فروش‌های قبلی با مدل پیش‌پرداخت حفظ شده‌اند.</i>' . "\n"))
-            . '👥 حداقل تعداد کاربر در هر خرید/شارژ: <b>'
-                . fa_digits(unlimited_min_users($product)) . "</b>\n"
+            . '💰 پیش‌پرداخت اولیهٔ پنل: <b>'
+                . ((int) ($product['prepaid_amount'] ?? 0) > 0
+                    ? money((int) $product['prepaid_amount'])
+                    : 'ندارد (صفر)') . "</b>\n"
             . ($hourlyUnlimited
                 ? ('💰 حداقل موجودی کیف پول برای خرید: <b>'
                     . money(max(0, (int) ($product['min_balance'] ?? 0))) . "</b>\n")
@@ -528,7 +533,7 @@ function screen_product_admin(int|string $chat, ?int $messageId, int $productId)
             . UNLIMITED_ROLE_GUIDE;
         $rows = [
             [btn($hourlyUnlimited ? '💵 نرخ هر کاربرِ آنلاین / ساعت' : '💵 قیمت هر کاربر', "ad:pf:$productId:peruser"),
-             btn('👥 حداقل تعداد کاربر', "ad:pf:$productId:minusers")],
+             btn('💰 پیش‌پرداخت اولیه', "ad:pf:$productId:prepaid")],
             ...($hourlyUnlimited ? [[btn('💰 حداقل موجودی', "ad:pf:$productId:minbal"),
                 btn('📱 دستگاه', "ad:pf:$productId:devices")]] : [[btn('📱 دستگاه', "ad:pf:$productId:devices")]]),
             [btn('✏️ نام', "ad:pf:$productId:name"), btn('🎨 ایموجی', "ad:pf:$productId:emoji")],
@@ -551,6 +556,8 @@ function screen_product_admin(int|string $chat, ?int $messageId, int $productId)
         . '⏱ اجارهٔ ساعتی: <b>' . money((int) $product['hourly_price']) . "</b>\n"
         . '💵 قیمت هر گیگ: <b>' . money((int) $product['per_gb_price']) . "</b>\n"
         . '💰 حداقل موجودی: ' . money((int) $product['min_balance']) . "\n"
+        . '💳 پیش‌پرداخت اولیه: ' . ((int) ($product['prepaid_amount'] ?? 0) > 0
+            ? money((int) $product['prepaid_amount']) : 'ندارد') . "\n"
         . '👤 سقف کاربر: ' . fa_digits((int) $product['max_users']) . ' · 📱 دستگاه: '
         . fa_digits((int) $product['device_limit']) . "\n"
         . '⏳ اعتبار: ' . fa_digits((int) $product['days']) . ' روز · 📦 حجم: ' . $cap . "\n"
@@ -584,10 +591,11 @@ const PRODUCT_FIELDS = [
     'name'      => ['نام محصول', 'text', 'name'],
     'emoji'     => ['ایموجی', 'text', 'emoji'],
     'tagline'   => ['توضیح تکمیلی/نوع تانل (خالی = حذف)', 'text', 'note'],
-    'hourly'    => ['اجارهٔ ساعتی پنل حجمی (تومان) — 0 = بدون اجاره', 'int', 'hourly_price'],
+    'hourly'    => ['قیمت ساعتی هر کاربرِ آنلاین (تومان/ساعت) — 0 = قیمت ساعتی ندارد (رایگان)', 'int', 'hourly_price'],
     'pergb'     => ['قیمت هر گیگ مصرف (تومان)', 'int', 'per_gb_price'],
     'peruser'   => ['نرخ هر کاربرِ آنلاین پنل نامحدود (تومان در ساعت)', 'int', 'per_user_price'],
-    'minusers'  => ['حداقل تعداد کاربر پنل نامحدود', 'int', 'min_users'],
+    /* «حداقل تعداد کاربر» حذف شد: از این نسخه کاربر پایین‌ترین تعداد را خودش انتخاب می‌کند. */
+    'prepaid'   => ['مبلغ پیش‌پرداخت اولیهٔ این پنل (تومان) — 0 = بدون پیش‌پرداخت', 'int', 'prepaid_amount'],
     'minbal'    => ['حداقل موجودی کیف پول (تومان)', 'int', 'min_balance'],
     'users'     => ['سقف کاربر پنل', 'int', 'max_users'],
     'devices'   => ['تعداد دستگاه برای هر کاربر', 'int', 'device_limit'],

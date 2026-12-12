@@ -161,6 +161,8 @@ CREATE TABLE IF NOT EXISTS products (
     per_gb_price   INTEGER NOT NULL DEFAULT 0,
     hourly_price   INTEGER NOT NULL DEFAULT 0,
     min_balance    INTEGER NOT NULL DEFAULT 0,
+    /* پیش‌پرداخت اولیهٔ پنل (تومان) — 0 = بدون پیش‌پرداخت */
+    prepaid_amount INTEGER NOT NULL DEFAULT 0,
     renew_price    INTEGER NOT NULL DEFAULT 0,
     slots_needed   INTEGER NOT NULL DEFAULT 1,
     panel_prefix   TEXT    NOT NULL DEFAULT '',
@@ -215,7 +217,9 @@ CREATE TABLE IF NOT EXISTS panels (
     last_users      INTEGER NOT NULL DEFAULT 0,
     last_synced_at  INTEGER NOT NULL DEFAULT 0,
     billing_start_at INTEGER NOT NULL DEFAULT 0,
-    prepaid_amount  INTEGER NOT NULL DEFAULT 0
+    prepaid_amount  INTEGER NOT NULL DEFAULT 0,
+    /* باقی‌ماندهٔ پیش‌پرداخت؛ اول از این کم می‌شود، بعد از کیف پول */
+    prepaid_left    INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS pg_panels (
@@ -465,6 +469,8 @@ CREATE TABLE IF NOT EXISTS unlimited_hour_settlements (
     hourly_price  INTEGER NOT NULL DEFAULT 0,
     amount        INTEGER NOT NULL DEFAULT 0,
     status        TEXT    NOT NULL DEFAULT 'pending',
+    prepaid_amount INTEGER NOT NULL DEFAULT 0,
+    wallet_amount  INTEGER NOT NULL DEFAULT 0,
     created_at    INTEGER NOT NULL DEFAULT 0,
     settled_at    INTEGER NOT NULL DEFAULT 0,
     reported_at   INTEGER NOT NULL DEFAULT 0
@@ -618,6 +624,7 @@ function db_bootstrap(): void
                         'sale_type' => "TEXT NOT NULL DEFAULT 'metered'",
                         'per_user_price' => 'INTEGER NOT NULL DEFAULT 0',
                         'min_users' => 'INTEGER NOT NULL DEFAULT 1',
+                        'prepaid_amount' => 'INTEGER NOT NULL DEFAULT 0',
                         'unlimited_billing_mode' => "TEXT NOT NULL DEFAULT 'legacy'"],
         'pg_panels' => ['category_id' => 'INTEGER', 'api_key' => 'TEXT',
                         'dashboard_path' => "TEXT NOT NULL DEFAULT '/dashboard/'"],
@@ -625,6 +632,8 @@ function db_bootstrap(): void
                         'days' => 'INTEGER DEFAULT 30', 'hours' => 'INTEGER DEFAULT 0',
                         'created_at' => 'INTEGER DEFAULT 0',
                         'max_users' => 'INTEGER DEFAULT 0'],
+        'unlimited_hour_settlements' => ['prepaid_amount' => 'INTEGER NOT NULL DEFAULT 0',
+                        'wallet_amount' => 'INTEGER NOT NULL DEFAULT 0'],
         'receipts'  => ['card_chat' => 'TEXT', 'card_msg' => 'INTEGER DEFAULT 0'],
         'users'     => ['kyc_level' => 'INTEGER DEFAULT 0', 'kyc_phone' => 'TEXT',
                         'phone' => 'TEXT',
@@ -636,6 +645,7 @@ function db_bootstrap(): void
         'panels'    => ['pg_panel_id' => 'INTEGER', 'user_cap' => 'INTEGER DEFAULT 0',
                         'billing_start_at' => 'INTEGER DEFAULT 0',
                         'prepaid_amount' => 'INTEGER DEFAULT 0',
+                        'prepaid_left' => 'INTEGER NOT NULL DEFAULT 0',
                         'is_trial' => 'INTEGER DEFAULT 0',
                         'is_unlimited' => 'INTEGER DEFAULT 0',
                         'unlimited_user_price' => 'INTEGER NOT NULL DEFAULT 0',

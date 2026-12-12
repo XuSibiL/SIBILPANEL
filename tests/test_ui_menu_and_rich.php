@@ -296,7 +296,7 @@ oku(str_contains($adm, 'ad:root'), 'the jump-to-admin-menu button survives the c
 echo "\n== nothing else broke ==\n";
 oku(function_exists('pdf_card'), 'PDF card engine still loaded');
 oku(function_exists('hourly_engine_tick'), 'hourly engine still loaded');
-oku(PANEL_VERSION === '3.22.0', 'version is 3.22.0');
+oku(PANEL_VERSION === '3.23.0', 'version is 3.23.0');
 
 echo "\n$pass passed, $fail failed\n";
 exit($fail === 0 ? 0 : 1);
