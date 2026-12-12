@@ -21,7 +21,7 @@
 
 declare(strict_types=1);
 
-const PANEL_VERSION = '3.21.0';
+const PANEL_VERSION = '3.22.0';
 const IRAN_OFFSET   = 3.5 * 3600;
 const DAY           = 86400;
 
@@ -1704,6 +1704,12 @@ final class Tg
     /** ادیت اگر شد، وگرنه پیام تازه — همان رفتار show() در نسخهٔ پایتون */
     public static function show(int|string $chat, ?int $messageId, string $text, ?array $kb = null): void
     {
+        /* صفحه‌های کاربر خودکار «داخل‌پیامی» می‌شوند؛ پنل مدیریت دست‌نخورده
+           می‌ماند. اگر رندر rich ممکن نباشد، همین تابع مثل قبل ادامه می‌دهد. */
+        if (empty($GLOBALS['ui_rich_try']) && ui_rich_enabled() && ui_user_rows($kb)) {
+            ui_show($chat, $messageId, $text, $kb);
+            return;
+        }
         $kb = kb_ensure_back(kb_clean($kb));
         if ($messageId) {
             $result = self::call('editMessageText', [
@@ -2470,7 +2476,9 @@ function kb_ensure_back(?array $rows): ?array
     $isRoot = false;
     $hasBack = false;
     if (!empty($GLOBALS['panel_console_root'])) {
-        return $rows;   // صفحهٔ اول پنل مدیریت، بدون دکمهٔ بازگشت
+        /* خانهٔ پنل مدیریت: «بازگشت» یعنی صفحهٔ اول ربات */
+        $rows[] = [btn('🏠 بازگشت به صفحهٔ اصلی', 'home', null, UI_RED)];
+        return $rows;
     }
     if (!empty($GLOBALS['panel_kb_locked'])) {
         return $rows;   // مرحلهٔ فرم: فقط «❌ انصراف»، نه بازگشت اضافه
@@ -2506,6 +2514,33 @@ function kb_ensure_back(?array $rows): ?array
        نیفتد. */
     $scope = kb_page_scope($rows);
     $backData = $scope === 'ad' ? 'nav:back:ad' : 'nav:back';
+
+    /* پنل مدیریت: پایین هر صفحه دقیقاً یک ردیف بازگشت با دو دکمه —
+       یکی مستقیم به خانهٔ پنل مدیریت، یکی دقیقاً یک قدم عقب.
+       دکمه‌های بازگشتِ خودِ صفحه (ad:home / nav:back / 🔙 / « ) جمع می‌شوند
+       تا صفحه سه‌چهار دکمهٔ بازگشت هم‌زمان نداشته باشد. */
+    if ($scope === 'ad' && empty($GLOBALS['panel_kb_locked'])) {
+        $kept = [];
+        foreach ($rows as $row) {
+            $cleanRow = [];
+            foreach ($row as $button) {
+                $data = (string) ($button['callback_data'] ?? '');
+                $label = trim((string) ($button['text'] ?? ''));
+                $isBack = in_array($data, ['ad:home', 'nav:back', 'nav:back:ad', 'ad:root'], true)
+                    || preg_match('/^[«↩🔙]/u', $label) === 1;
+                if ($isBack) {
+                    continue;
+                }
+                $cleanRow[] = $button;
+            }
+            if ($cleanRow !== []) {
+                $kept[] = $cleanRow;
+            }
+        }
+        $kept[] = [btn('🏠 منوی مدیریت', 'ad:root', null, UI_BLUE),
+                   btn('⬅️ بازگشت به عقب', 'nav:back:ad', null, UI_BLUE)];
+        return $kept;
+    }
 
     /* هر دکمه‌ای که به «خانه» می‌رفت، حالا فقط یک قدم عقب می‌رود */
     foreach ($rows as $rowIndex => $row) {
@@ -2956,7 +2991,17 @@ function ui_rows_rich_safe(array $rows): bool
             if ($count > 40) {
                 return false;
             }
-            if (isset($button['copy_text']) || isset($button['web_app'])
+            if (isset($button['copy_text'])) {
+                /* دکمهٔ کپی هم داخل پیام می‌رود: متن کپی به callback تبدیل
+                   می‌شود و ربات همان مقدار را در یک بلوک کد می‌فرستد (لمس =
+                   کپی). اگر متن بلندتر از حد تلگرام باشد، همان اینلاین می‌ماند. */
+                $copy = (string) ($button['copy_text']['text'] ?? '');
+                if ($copy === '' || strlen('cp:' . $copy) > 64) {
+                    return false;
+                }
+                continue;
+            }
+            if (isset($button['web_app'])
                 || isset($button['login_url']) || isset($button['switch_inline_query'])) {
                 return false;
             }
@@ -3091,6 +3136,16 @@ function ui_inline_nodes(string $line): string|array|null
  */
 function ui_show(int|string $chat, ?int $messageId, string $html, ?array $kb = null): void
 {
+    $GLOBALS['ui_rich_try'] = true;
+    try {
+        ui_show_inner($chat, $messageId, $html, $kb);
+    } finally {
+        $GLOBALS['ui_rich_try'] = false;
+    }
+}
+
+function ui_show_inner(int|string $chat, ?int $messageId, string $html, ?array $kb = null): void
+{
     if (!ui_rich_enabled()) {
         Tg::show($chat, $messageId, $html, $kb);
         return;
@@ -3105,6 +3160,7 @@ function ui_show(int|string $chat, ?int $messageId, string $html, ?array $kb = n
         Tg::show($chat, $messageId, $html, $kb);
         return;
     }
+    $rows = ui_copy_to_callback($rows);
     foreach (ui_rich_blocks($rows) as $block) {
         $blocks[] = $block;
     }
@@ -3118,6 +3174,58 @@ function ui_show(int|string $chat, ?int $messageId, string $html, ?array $kb = n
     if (!Tg::rich($chat, $messageId, ['blocks' => $blocks, 'is_rtl' => true])) {
         Tg::show($chat, $messageId, $html, $kb);
     }
+}
+
+/** دکمهٔ کپی → دکمهٔ داخل پیام با callback کوچک `cp:<متن>` */
+function ui_copy_to_callback(array $rows): array
+{
+    foreach ($rows as $rowIndex => $row) {
+        if (!is_array($row)) {
+            continue;
+        }
+        foreach ($row as $buttonIndex => $button) {
+            if (!is_array($button) || !isset($button['copy_text'])) {
+                continue;
+            }
+            $value = (string) ($button['copy_text']['text'] ?? '');
+            if ($value === '' || strlen('cp:' . $value) > 64) {
+                continue;
+            }
+            $style = (string) ($button['style'] ?? UI_GREEN);
+            $rows[$rowIndex][$buttonIndex] = btn((string) ($button['text'] ?? '📋 کپی'),
+                'cp:' . $value, null, $style);
+        }
+    }
+    return $rows;
+}
+
+/**
+ * آیا این دکمه‌ها را می‌شود داخل پیام آورد؟ (هم صفحه‌های کاربر، هم پنل مدیریت)
+ * تا هیچ دکمهٔ شیشه‌ای باقی نماند؛ صفحهٔ خانهٔ پنل مدیریت با کیبورد پایین
+ * کار می‌کند و از این مسیر رد نمی‌شود.
+ */
+function ui_user_rows(?array $kb): bool
+{
+    if ($kb === null || $kb === []) {
+        return false;
+    }
+    if (!empty($GLOBALS['panel_console_root'])) {
+        return false;
+    }
+    $count = 0;
+    foreach ($kb as $row) {
+        if (!is_array($row)) {
+            return false;
+        }
+        foreach ($row as $button) {
+            if (!is_array($button)) {
+                return false;
+            }
+            $count++;
+            $data = (string) ($button['callback_data'] ?? '');
+        }
+    }
+    return $count > 0;
 }
 /* 6) Conversation state (persisted — survives service restarts) */
 
@@ -16707,6 +16815,27 @@ function handle_callback_inner(array $cb): void
 
     Tg::answer_later($cbId);
 
+    /* ── 🏠 بازگشت مستقیم به خانهٔ پنل مدیریت (از هر صفحه‌ای) ─────────── */
+    if ($data === 'ad:root') {
+        if (!is_staff($uid)) {
+            Tg::answer($cbId, '⛔️ فقط برای مدیر', true);
+            return;
+        }
+        nav_set($uid, [], 'ad');
+        $GLOBALS['panel_console_root'] = true;
+        screen_console($chatId, $messageId);
+        return;
+    }
+
+    /* ── 📋 دکمهٔ کپی داخل پیام: متن در بلوک کد می‌آید (لمس = کپی) ─────── */
+    if (str_starts_with($data, 'cp:')) {
+        $value = substr($data, 3);
+        Tg::answer($cbId, '📋 برای کپی، روی متن بزن');
+        Tg::send($chatId, '📋 <b>روی متن زیر بزن تا کپی شود:</b>' . "\n<code>" . e($value) . '</code>',
+            [[btn('« بازگشت', 'home', null, UI_RED)]]);
+        return;
+    }
+
     /* ── منوی کاربر ───────────────────────────────────────────────────── */
     if ($data === 'home') {
         State::clear($uid);
@@ -16779,18 +16908,14 @@ function handle_callback_inner(array $cb): void
                 if (!set_bool('ref_enabled', true)) {
                     $text .= "\n\n🔴 برنامهٔ دعوت فعلاً خاموش است.";
                 }
+                /* فقط یک دکمه: تلگرام خودش لیست مخاطبین را باز می‌کند */
                 $refRows = [];
                 if ($link !== '') {
-                    $refRows[] = [btn('📤 اشتراک‌گذاری لینک', null,
+                    $refRows[] = [btn('📤 ارسال لینک به دوستان', null,
                         ref_share_url($link, '🎁 با لینک من در ' . bot_name() . ' عضو شو'),
-                        'success')];
-                    $refRows[] = [btn('⚡️ ارسال سریع در تلگرام', null,
-                        ref_share_deeplink($link, '🎁 با لینک من در ' . bot_name() . ' عضو شو'),
-                        'primary')];
-                    $refRows[] = [btn('📋 فرستادن لینک به دوست', 'ref:share', null, 'primary')];
+                        UI_BLUE)];
                 }
-                $refRows[] = [btn('« بازگشت', 'home', null, 'danger')];
-                Tg::show($chatId, $messageId, $text, $refRows);
+                ui_show($chatId, $messageId, $text, $refRows);
                 return;
         }
     }
