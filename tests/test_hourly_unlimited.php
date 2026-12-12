@@ -29,6 +29,16 @@ function okhu(bool $condition, string $label): void
     echo "  FAIL $label\n";
 }
 
+function callback_hu(int $uid, string $data): void
+{
+    handle_callback([
+        'id' => 'hu-' . bin2hex(random_bytes(4)),
+        'from' => ['id' => $uid, 'first_name' => 'آزمایش', 'username' => 'hutest'],
+        'message' => ['message_id' => 1, 'chat' => ['id' => $uid, 'type' => 'private']],
+        'data' => $data,
+    ]);
+}
+
 function make_hourly_unlimited_panel(int $uid, string $username, int $rate, int $created): int
 {
     return DB::exec('INSERT INTO panels(tg_id, product_id, panel_username, panel_password, label, '
@@ -164,6 +174,41 @@ $legacy = DB::one('SELECT * FROM panels WHERE id=?', [$legacyId]) ?? [];
 $legacyObserve = unlimited_online_record_observations($legacy, [
     ['id' => 999, 'username' => 'legacy', 'connections' => 1, 'sampled_at' => $hour + 1],
 ]);
+echo "\n== v3.23.1: hourly purchase asks for no user count ==\n";
+$buyCat = DB::exec('INSERT INTO categories(name, emoji, active, sort, created_at) VALUES(?,?,?,?,?)',
+    ['ساعتی', '⏱', 1, 1, now_ts()]);
+$buyProduct = DB::exec('INSERT INTO products(name, emoji, note, category, category_id, role_id, '
+    . 'group_ids, max_users, device_limit, days, data_cap_gb, per_gb_price, hourly_price, '
+    . 'min_balance, renew_price, slots_needed, panel_prefix, trial, active, created_at, panel_id, '
+    . 'sale_type, per_user_price, min_users, unlimited_billing_mode, prepaid_amount) '
+    . 'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    ['پنل نامحدود تست', '♾️', '', 'v2ray', $buyCat, 1, '[]', 0, 1, 0, 0, 0, 0, 0, 0, 1, '', 0, 1,
+     now_ts(), 1, PRODUCT_SALE_UNLIMITED_USERS, 900, 1, UNLIMITED_BILLING_HOURLY, 5000]);
+Tg::$outbox = [];
+screen_product($buyUid = 990501, null, $buyProduct);
+$buyRaw = (string) json_encode(Tg::$outbox, JSON_UNESCAPED_UNICODE);
+okhu(str_contains($buyRaw, 'buy:now:' . $buyProduct), 'hourly product shows a single buy button');
+okhu(!str_contains($buyRaw, 'buy:users:' . $buyProduct), 'hourly product has no user-count button');
+okhu(str_contains($buyRaw, 'قیمت ساعتی پنل'), 'product page prints the hourly price line');
+okhu(str_contains($buyRaw, 'پیش‌پرداخت پنل'), 'product page prints the prepaid line');
+okhu(!str_contains($buyRaw, 'حداقل'), 'product page has no minimum-user line');
+
+user_ensure($buyUid, 'خریدار ساعتی', 'hourlybuyer');
+add_balance($buyUid, 100000, 'test', 'seed', 'hourly buy wallet');
+Tg::$outbox = [];
+callback_hu($buyUid, 'buy:now:' . $buyProduct);
+$unameRaw = (string) json_encode(Tg::$outbox, JSON_UNESCAPED_UNICODE);
+$cap = unlimited_default_cap();
+okhu(str_contains($unameRaw, 'uname:buyu:' . $buyProduct . ':rand'),
+    'buy goes straight to username choice with the configured cap');
+okhu(!str_contains($unameRaw, 'تعداد کاربر'),
+    'username screen no longer shows a user count');
+callback_hu($buyUid, 'uname:buyu:' . $buyProduct . ':rand:' . $cap);
+$order = DB::one("SELECT * FROM orders WHERE tg_id=? ORDER BY id DESC LIMIT 1", [$buyUid]);
+$payload = json_decode((string) ($order['payload'] ?? '{}'), true) ?: [];
+okhu((int) ($order['price'] ?? -1) === 0, 'hourly panel invoice is free');
+okhu((int) ($payload['user_count'] ?? 0) === $cap, 'order stores the default cap, not a chosen count');
+
 echo "\n== compatibility boundaries ==\n";
 okhu($legacyObserve['active_minutes'] === 0,
     'legacy unlimited snapshot does not enter the new live-minute engine');

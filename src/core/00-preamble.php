@@ -21,7 +21,7 @@
 
 declare(strict_types=1);
 
-const PANEL_VERSION = '3.23.0';
+const PANEL_VERSION = '3.23.1';
 const IRAN_OFFSET   = 3.5 * 3600;
 const DAY           = 86400;
 

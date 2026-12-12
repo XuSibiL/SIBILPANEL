@@ -375,12 +375,33 @@ function handle_callback_inner(array $cb): void
             screen_product($chatId, $messageId, (int) ($parts[2] ?? 0));
             return;
         }
+        if ($what === 'now') {
+            /* v3.23.1 — خرید پنل نامحدود ساعتی بدون پرسیدن تعداد کاربر:
+               مستقیم به انتخاب نام کاربری؛ سقف با تنظیم ربات ست می‌شود. */
+            $productId = (int) ($parts[2] ?? 0);
+            $product = product_get($productId);
+            if ($product === null || (int) $product['active'] !== 1) {
+                Tg::show($chatId, $messageId, 'این محصول موجود نیست.',
+                    [[btn('« خرید پنل', 'menu:buy', null, 'danger')]]);
+                return;
+            }
+            if (!product_is_hourly_unlimited($product)) {
+                screen_unlimited_initial_users($chatId, $messageId, $uid, $productId);
+                return;
+            }
+            screen_username_choice($chatId, $messageId, $productId, 'buyu', unlimited_default_cap());
+            return;
+        }
         if ($what === 'users') {
             $productId = (int) ($parts[2] ?? 0);
             $product = product_get($productId);
             if ($product === null || (int) $product['active'] !== 1 || !product_is_unlimited($product)) {
                 Tg::show($chatId, $messageId, 'این پنل نامحدود فعال نیست.',
                     [[btn('« بازگشت', 'menu:buy', null, 'danger')]]);
+                return;
+            }
+            if (product_is_hourly_unlimited($product)) {
+                screen_username_choice($chatId, $messageId, $productId, 'buyu', unlimited_default_cap());
                 return;
             }
             screen_unlimited_initial_users($chatId, $messageId, $uid, $productId);
@@ -392,8 +413,14 @@ function handle_callback_inner(array $cb): void
                 Tg::show($chatId, $messageId, 'محصول پیدا نشد.', home_kb($uid));
                 return;
             }
-            /* callback قدیمی یا دستی نباید پنل نامحدود را بدون تعداد کاربر بسازد. */
+            /* callback قدیمی یا دستی نباید پنل نامحدود را بدون تعداد کاربر بسازد؛
+               فقط پنل ساعتی است که تعداد کاربر ندارد. */
             if (product_is_unlimited($product)) {
+                if (product_is_hourly_unlimited($product)) {
+                    screen_username_choice($chatId, $messageId, (int) $product['id'], 'buyu',
+                        unlimited_default_cap());
+                    return;
+                }
                 screen_unlimited_initial_users($chatId, $messageId, $uid, (int) $product['id']);
                 return;
             }
@@ -826,7 +853,7 @@ function handle_callback_inner(array $cb): void
             screen_trial($chatId, $messageId, $uid);
             return;
         }
-        if ($mode === 'buyu') {
+        if ($mode === 'buyu' && !product_is_hourly_unlimited($product ?? [])) {
             [$countOk, $countWhy] = unlimited_user_count_check($product, $unlimitedUsers);
             if (!$countOk) {
                 Tg::answer($cbId, strip_tags($countWhy), true);

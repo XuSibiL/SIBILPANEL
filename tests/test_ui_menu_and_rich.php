@@ -293,10 +293,20 @@ $adm = json_encode(Tg::$outbox, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
 oku(str_contains($adm, 'rich_message'), 'an admin sub-page renders its buttons inside the message');
 oku(str_contains($adm, 'ad:root'), 'the jump-to-admin-menu button survives the conversion');
 
+echo "\n== v3.23.1: broken HTML can never kill a screen ==\n";
+oku(tg_balance_html('سلام <b>پنل') === 'سلام <b>پنل</b>', 'unclosed bold is closed');
+oku(tg_balance_html('a </b> b') === 'a  b', 'stray closing tag is dropped');
+oku(tg_balance_html('<b>a <i>b</b> c</i>') === '<b>a <i>b</i></b> c', 'crossed tags are re-ordered');
+oku(tg_balance_html('<b>ok</b>') === '<b>ok</b>', 'balanced text is untouched');
+$homeRaw = home_text((int) DB::val('SELECT tg_id FROM users ORDER BY tg_id LIMIT 1', [], 0));
+oku(substr_count($homeRaw, '<b>') === substr_count($homeRaw, '</b>'),
+    'home screen ships balanced bold tags');
+oku(tg_balance_html($homeRaw) === $homeRaw, 'home screen needs no HTML repair');
+
 echo "\n== nothing else broke ==\n";
 oku(function_exists('pdf_card'), 'PDF card engine still loaded');
 oku(function_exists('hourly_engine_tick'), 'hourly engine still loaded');
-oku(PANEL_VERSION === '3.23.0', 'version is 3.23.0');
+oku(PANEL_VERSION === '3.23.1', 'version is 3.23.1');
 
 echo "\n$pass passed, $fail failed\n";
 exit($fail === 0 ? 0 : 1);

@@ -118,7 +118,7 @@ function deliver_panel_order(array $order): array
         || !empty($payloadOrder['unlimited_users']));
     $unlimitedUsers = (int) ($payloadOrder['user_count'] ?? 0);
     $unlimitedUnit = (int) ($payloadOrder['per_user_price'] ?? 0);
-    $unlimitedMin = max(1, (int) ($payloadOrder['min_users'] ?? 1));
+    $unlimitedMin = 1;      // v3.23.0: «حداقل تعداد کاربر» حذف شد
     /* The order payload is the immutable economics snapshot.  Old orders have
        no mode, so they remain the legacy up-front product by design. */
     $unlimitedHourly = $isUnlimited
@@ -141,8 +141,10 @@ function deliver_panel_order(array $order): array
     /* قیمت و تعداد در payload سفارش snapshot هستند تا تغییر محصول پس از پرداخت
        به مبلغ/سقف فروخته‌شده اثر نگذارد. مدل v3.18.7 فقط دقیقه‌های اتصال تأییدشده
        را بعداً از کیف پول می‌گیرد؛ هیچ ظرفیت/ساعت نخست پیش‌فاکتور نمی‌شود. */
-    if ($isUnlimited && ($unlimitedUsers < $unlimitedMin || $unlimitedUsers > UNLIMITED_USERS_MAX
-        || $unlimitedUnit <= 0 || $unlimitedUsers > intdiv(PHP_INT_MAX, $unlimitedUnit)
+    /* v3.23.1 — نرخ صفر مجاز است (پنل رایگان) و تعداد کاربر دیگر از خریدار
+       پرسیده نمی‌شود؛ فقط عدد مثبت و تطابق مبلغ فاکتور بررسی می‌شود. */
+    if ($isUnlimited && ($unlimitedUsers < 1 || $unlimitedUsers > UNLIMITED_USERS_MAX
+        || $unlimitedUnit < 0 || ($unlimitedUnit > 0 && $unlimitedUsers > intdiv(PHP_INT_MAX, $unlimitedUnit))
         || $unlimitedExpected !== (int) $order['price'])) {
         return [false, 'اطلاعات تعداد کاربر یا نرخ ساعتی این سفارش نامعتبر است؛ با پشتیبانی تماس بگیرید.'];
     }

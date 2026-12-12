@@ -129,6 +129,19 @@ function product_get(int $id): ?array
 const PRODUCT_SALE_METERED = 'metered';
 const PRODUCT_SALE_UNLIMITED_USERS = 'unlimited_users';
 const UNLIMITED_USERS_MAX = 1000000;
+
+/**
+ * v3.23.1 — «انتخاب تعداد کاربر» از خرید پنل نامحدود برداشته شد.
+ * سقف کاربری که ربات روی پنلِ فروخته‌شده ست می‌کند همین عدد است و با تنظیم
+ * `unlimited_default_cap` (بدون تغییر کد) قابل تغییر است.
+ */
+const UNLIMITED_DEFAULT_CAP = 1000;
+
+function unlimited_default_cap(): int
+{
+    $value = set_int('unlimited_default_cap', UNLIMITED_DEFAULT_CAP);
+    return max(1, min(UNLIMITED_USERS_MAX, $value > 0 ? $value : UNLIMITED_DEFAULT_CAP));
+}
 /* `legacy` is deliberately the migration default.  A sold plan must never be
    re-priced merely because its catalog product later changes. */
 const UNLIMITED_BILLING_LEGACY = 'legacy';

@@ -78,6 +78,67 @@ function tg_plain_text(string $text): string
     return is_string($clean) ? $clean : $text;
 }
 
+/**
+ * تعادل تگ‌های HTML را برمی‌گرداند: تگ بستهٔ بی‌جفت حذف و تگ بازِ بی‌بسته در
+ * انتهای متن بسته می‌شود.
+ *
+ * چرا لازم است: تلگرام با یک `<b>` بازِ بی‌بسته کل پیام را رد می‌کند
+ * (`can't parse entities`) و کاربر هیچ دکمه‌ای نمی‌بیند. با این تابع حتی اگر
+ * جایی در متن لو برود، همان صفحه با قالب‌بندی سالم تحویل داده می‌شود.
+ */
+function tg_balance_html(string $text, bool $keepEmoji = true): string
+{
+    if ($text === '' || !str_contains($text, '<')) {
+        return $text;
+    }
+    $tags = ['b', 'strong', 'i', 'em', 'u', 'ins', 's', 'strike', 'del', 'code', 'pre',
+        'blockquote', 'a', 'span', 'tg-spoiler', 'tg-emoji'];
+    $pattern = '~<(/?)([a-zA-Z][a-zA-Z0-9-]*)((?:\s[^>]*)?)>~u';
+    $out = '';
+    $stack = [];
+    $offset = 0;
+    if (preg_match_all($pattern, $text, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE) === false) {
+        return $text;
+    }
+    foreach ($matches as $match) {
+        $whole = $match[0][0];
+        $start = (int) $match[0][1];
+        $closing = $match[1][0] === '/';
+        $name = strtolower($match[2][0]);
+        $out .= substr($text, $offset, $start - $offset);
+        $offset = $start + strlen($whole);
+        if (!in_array($name, $tags, true)) {
+            $out .= $whole;          // تگ ناشناخته را دست نمی‌زنیم
+            continue;
+        }
+        if ($name === 'tg-emoji' && !$keepEmoji) {
+            continue;                // حالت «ایموجی استاندارد»: خودِ تگ حذف، محتوا می‌ماند
+        }
+        if (!$closing) {
+            $stack[] = $name;
+            $out .= $whole;
+            continue;
+        }
+        $index = array_search($name, array_reverse($stack, true), true);
+        if ($index === false) {
+            continue;                // تگ بستهٔ بی‌جفت: حذف
+        }
+        /* تگ‌های بازِ بعد از آن را ببند تا ترتیب درست بماند */
+        while ($stack !== [] && end($stack) !== $name) {
+            $open = array_pop($stack);
+            $out .= '</' . $open . '>';
+        }
+        array_pop($stack);
+        $out .= $whole;
+    }
+    $out .= substr($text, $offset);
+    while ($stack !== []) {
+        $open = array_pop($stack);
+        $out .= '</' . $open . '>';
+    }
+    return $out;
+}
+
 /** یک دکمه را از ایموجی سفارشی خالی می‌کند */
 function tg_plain_button(array $button): array
 {
@@ -189,11 +250,20 @@ final class Tg
                 self::$plainRetry = true;
                 try {
                     $plain = $params;
+                    $parseEntity = str_contains(mb_strtolower($description), 'parse entities')
+                        || str_contains(mb_strtolower($description), 'parse_entities');
                     if (isset($plain['text'])) {
                         $plain['text'] = tg_plain_text((string) $plain['text']);
+                        if ($parseEntity) {
+                            /* تعادل تگ‌ها را برگردان؛ پیام هرگز با HTML خراب رد نمی‌شود */
+                            $plain['text'] = tg_balance_html((string) $plain['text']);
+                        }
                     }
                     if (isset($plain['caption'])) {
                         $plain['caption'] = tg_plain_text((string) $plain['caption']);
+                        if ($parseEntity) {
+                            $plain['caption'] = tg_balance_html((string) $plain['caption']);
+                        }
                     }
                     if (isset($plain['reply_markup']['inline_keyboard'])) {
                         $plain['reply_markup']['inline_keyboard'] =

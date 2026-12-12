@@ -10,7 +10,7 @@ function home_text(int $uid): string
     [$free, $bought, $used] = slots_total($uid);
     return "👋 سلام <b>{$name}</b>\n"
         . '➖➖➖➖➖➖➖➖' . "\n"
-        . 'به <b>' . e(bot_name()) . " خوش آمدید 🌟\n"
+        . 'به <b>' . e(bot_name()) . "</b> خوش آمدید 🌟\n"
         . 'اینجا پنلت را می‌سازی و مدیریت می‌کنی؛ تنها بابت چیزی که مصرف می‌کنی پرداخت می‌کنی — نه یک ریال بیشتر.' . "\n"
         . '➖➖➖➖➖➖➖➖' . "\n"
         . '🧩 اسلات آزاد: <b>' . fa_digits($free + $bought) . '</b> · مصرف‌شده: ' . fa_digits($used) . "\n"
@@ -254,7 +254,11 @@ function screen_product(int|string $chat, ?int $messageId, int $productId): void
         return;
     }
     $rows = [];
-    if (product_is_unlimited($product)) {
+    if (product_is_hourly_unlimited($product)) {
+        /* v3.23.1 — پنل نامحدود ساعتی دیگر «انتخاب تعداد کاربر» ندارد؛
+           فقط یک دکمهٔ خرید که مستقیم به انتخاب نام کاربری می‌رود. */
+        $rows[] = [btn('🛒 خرید', 'buy:now:' . $productId, null, 'success')];
+    } elseif (product_is_unlimited($product)) {
         $rows[] = [btn('👥 تعداد کاربر دلخواه', 'buy:users:' . $productId, null, 'success')];
     } else {
         $rows[] = [btn('🟧 خرید این پنل', 'buy:confirm:' . $productId, null, 'success')];
@@ -1265,11 +1269,12 @@ function screen_username_choice(int|string $chat, ?int $messageId, int $productI
         return;
     }
     $title = $mode === 'trial' ? '🧪 پنل تست' : '🛒 خرید پنل';
-    $countLine = $mode === 'buyu'
+    /* v3.23.1 — شمارش کاربر فقط در خریدهای قدیمیِ «تعداد دلخواه» نمایش داده
+       می‌شود؛ خرید ساعتی هیچ عددی ندارد. */
+    $countLine = ($mode === 'buyu' && $unlimitedUsers > 0 && !product_is_hourly_unlimited($product ?? []))
         ? '👥 تعداد کاربر: <b>' . fa_digits($unlimitedUsers) . "</b>\n\n" : '';
     $suffix = $mode === 'buyu' ? ':' . $unlimitedUsers : '';
-    $back = $mode === 'trial' ? 'menu:trial'
-        : ($mode === 'buyu' ? 'buy:users:' . $productId : 'buy:p:' . $productId);
+    $back = $mode === 'trial' ? 'menu:trial' : 'buy:p:' . $productId;
     $text = '<b>' . $title . '</b>' . "\n\n"
         . ($product !== null ? $product['emoji'] . ' ' . e((string) $product['name']) . "\n" : '')
         . $countLine
@@ -1725,7 +1730,10 @@ function screen_panel_detail(int|string $chat, ?int $messageId, int $panelId): v
     }
     if ($isUnlimited) {
         $rows[] = [btn('🔑 تغییر رمز', 'pn:' . $panelId . ':pass', null, 'primary')];
-        $rows[] = [btn('➕ شارژ / افزودن کاربر', 'pn:' . $panelId . ':users', null, 'success')];
+        if (!panel_is_hourly_unlimited($panel)) {
+            /* پنل ساعتی دیگر تعداد کاربر نمی‌فروشد؛ سقف هنگام فروش ست شده است. */
+            $rows[] = [btn('➕ شارژ / افزودن کاربر', 'pn:' . $panelId . ':users', null, 'success')];
+        }
     } else {
         $rows[] = [btn('🔑 تغییر رمز', 'pn:' . $panelId . ':pass', null, 'primary'),
                    btn('📱 دستگاه‌ها', 'pn:' . $panelId . ':sec', null, 'primary')];

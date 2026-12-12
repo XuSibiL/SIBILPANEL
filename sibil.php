@@ -21,7 +21,7 @@
 
 declare(strict_types=1);
 
-const PANEL_VERSION = '3.23.0';
+const PANEL_VERSION = '3.23.1';
 const IRAN_OFFSET   = 3.5 * 3600;
 const DAY           = 86400;
 
@@ -1543,6 +1543,67 @@ function tg_plain_text(string $text): string
     return is_string($clean) ? $clean : $text;
 }
 
+/**
+ * تعادل تگ‌های HTML را برمی‌گرداند: تگ بستهٔ بی‌جفت حذف و تگ بازِ بی‌بسته در
+ * انتهای متن بسته می‌شود.
+ *
+ * چرا لازم است: تلگرام با یک `<b>` بازِ بی‌بسته کل پیام را رد می‌کند
+ * (`can't parse entities`) و کاربر هیچ دکمه‌ای نمی‌بیند. با این تابع حتی اگر
+ * جایی در متن لو برود، همان صفحه با قالب‌بندی سالم تحویل داده می‌شود.
+ */
+function tg_balance_html(string $text, bool $keepEmoji = true): string
+{
+    if ($text === '' || !str_contains($text, '<')) {
+        return $text;
+    }
+    $tags = ['b', 'strong', 'i', 'em', 'u', 'ins', 's', 'strike', 'del', 'code', 'pre',
+        'blockquote', 'a', 'span', 'tg-spoiler', 'tg-emoji'];
+    $pattern = '~<(/?)([a-zA-Z][a-zA-Z0-9-]*)((?:\s[^>]*)?)>~u';
+    $out = '';
+    $stack = [];
+    $offset = 0;
+    if (preg_match_all($pattern, $text, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE) === false) {
+        return $text;
+    }
+    foreach ($matches as $match) {
+        $whole = $match[0][0];
+        $start = (int) $match[0][1];
+        $closing = $match[1][0] === '/';
+        $name = strtolower($match[2][0]);
+        $out .= substr($text, $offset, $start - $offset);
+        $offset = $start + strlen($whole);
+        if (!in_array($name, $tags, true)) {
+            $out .= $whole;          // تگ ناشناخته را دست نمی‌زنیم
+            continue;
+        }
+        if ($name === 'tg-emoji' && !$keepEmoji) {
+            continue;                // حالت «ایموجی استاندارد»: خودِ تگ حذف، محتوا می‌ماند
+        }
+        if (!$closing) {
+            $stack[] = $name;
+            $out .= $whole;
+            continue;
+        }
+        $index = array_search($name, array_reverse($stack, true), true);
+        if ($index === false) {
+            continue;                // تگ بستهٔ بی‌جفت: حذف
+        }
+        /* تگ‌های بازِ بعد از آن را ببند تا ترتیب درست بماند */
+        while ($stack !== [] && end($stack) !== $name) {
+            $open = array_pop($stack);
+            $out .= '</' . $open . '>';
+        }
+        array_pop($stack);
+        $out .= $whole;
+    }
+    $out .= substr($text, $offset);
+    while ($stack !== []) {
+        $open = array_pop($stack);
+        $out .= '</' . $open . '>';
+    }
+    return $out;
+}
+
 /** یک دکمه را از ایموجی سفارشی خالی می‌کند */
 function tg_plain_button(array $button): array
 {
@@ -1654,11 +1715,20 @@ final class Tg
                 self::$plainRetry = true;
                 try {
                     $plain = $params;
+                    $parseEntity = str_contains(mb_strtolower($description), 'parse entities')
+                        || str_contains(mb_strtolower($description), 'parse_entities');
                     if (isset($plain['text'])) {
                         $plain['text'] = tg_plain_text((string) $plain['text']);
+                        if ($parseEntity) {
+                            /* تعادل تگ‌ها را برگردان؛ پیام هرگز با HTML خراب رد نمی‌شود */
+                            $plain['text'] = tg_balance_html((string) $plain['text']);
+                        }
                     }
                     if (isset($plain['caption'])) {
                         $plain['caption'] = tg_plain_text((string) $plain['caption']);
+                        if ($parseEntity) {
+                            $plain['caption'] = tg_balance_html((string) $plain['caption']);
+                        }
                     }
                     if (isset($plain['reply_markup']['inline_keyboard'])) {
                         $plain['reply_markup']['inline_keyboard'] =
@@ -3902,6 +3972,19 @@ function product_get(int $id): ?array
 const PRODUCT_SALE_METERED = 'metered';
 const PRODUCT_SALE_UNLIMITED_USERS = 'unlimited_users';
 const UNLIMITED_USERS_MAX = 1000000;
+
+/**
+ * v3.23.1 — «انتخاب تعداد کاربر» از خرید پنل نامحدود برداشته شد.
+ * سقف کاربری که ربات روی پنلِ فروخته‌شده ست می‌کند همین عدد است و با تنظیم
+ * `unlimited_default_cap` (بدون تغییر کد) قابل تغییر است.
+ */
+const UNLIMITED_DEFAULT_CAP = 1000;
+
+function unlimited_default_cap(): int
+{
+    $value = set_int('unlimited_default_cap', UNLIMITED_DEFAULT_CAP);
+    return max(1, min(UNLIMITED_USERS_MAX, $value > 0 ? $value : UNLIMITED_DEFAULT_CAP));
+}
 /* `legacy` is deliberately the migration default.  A sold plan must never be
    re-priced merely because its catalog product later changes. */
 const UNLIMITED_BILLING_LEGACY = 'legacy';
@@ -5630,7 +5713,7 @@ function home_text(int $uid): string
     [$free, $bought, $used] = slots_total($uid);
     return "👋 سلام <b>{$name}</b>\n"
         . '➖➖➖➖➖➖➖➖' . "\n"
-        . 'به <b>' . e(bot_name()) . " خوش آمدید 🌟\n"
+        . 'به <b>' . e(bot_name()) . "</b> خوش آمدید 🌟\n"
         . 'اینجا پنلت را می‌سازی و مدیریت می‌کنی؛ تنها بابت چیزی که مصرف می‌کنی پرداخت می‌کنی — نه یک ریال بیشتر.' . "\n"
         . '➖➖➖➖➖➖➖➖' . "\n"
         . '🧩 اسلات آزاد: <b>' . fa_digits($free + $bought) . '</b> · مصرف‌شده: ' . fa_digits($used) . "\n"
@@ -5874,7 +5957,11 @@ function screen_product(int|string $chat, ?int $messageId, int $productId): void
         return;
     }
     $rows = [];
-    if (product_is_unlimited($product)) {
+    if (product_is_hourly_unlimited($product)) {
+        /* v3.23.1 — پنل نامحدود ساعتی دیگر «انتخاب تعداد کاربر» ندارد؛
+           فقط یک دکمهٔ خرید که مستقیم به انتخاب نام کاربری می‌رود. */
+        $rows[] = [btn('🛒 خرید', 'buy:now:' . $productId, null, 'success')];
+    } elseif (product_is_unlimited($product)) {
         $rows[] = [btn('👥 تعداد کاربر دلخواه', 'buy:users:' . $productId, null, 'success')];
     } else {
         $rows[] = [btn('🟧 خرید این پنل', 'buy:confirm:' . $productId, null, 'success')];
@@ -6885,11 +6972,12 @@ function screen_username_choice(int|string $chat, ?int $messageId, int $productI
         return;
     }
     $title = $mode === 'trial' ? '🧪 پنل تست' : '🛒 خرید پنل';
-    $countLine = $mode === 'buyu'
+    /* v3.23.1 — شمارش کاربر فقط در خریدهای قدیمیِ «تعداد دلخواه» نمایش داده
+       می‌شود؛ خرید ساعتی هیچ عددی ندارد. */
+    $countLine = ($mode === 'buyu' && $unlimitedUsers > 0 && !product_is_hourly_unlimited($product ?? []))
         ? '👥 تعداد کاربر: <b>' . fa_digits($unlimitedUsers) . "</b>\n\n" : '';
     $suffix = $mode === 'buyu' ? ':' . $unlimitedUsers : '';
-    $back = $mode === 'trial' ? 'menu:trial'
-        : ($mode === 'buyu' ? 'buy:users:' . $productId : 'buy:p:' . $productId);
+    $back = $mode === 'trial' ? 'menu:trial' : 'buy:p:' . $productId;
     $text = '<b>' . $title . '</b>' . "\n\n"
         . ($product !== null ? $product['emoji'] . ' ' . e((string) $product['name']) . "\n" : '')
         . $countLine
@@ -7345,7 +7433,10 @@ function screen_panel_detail(int|string $chat, ?int $messageId, int $panelId): v
     }
     if ($isUnlimited) {
         $rows[] = [btn('🔑 تغییر رمز', 'pn:' . $panelId . ':pass', null, 'primary')];
-        $rows[] = [btn('➕ شارژ / افزودن کاربر', 'pn:' . $panelId . ':users', null, 'success')];
+        if (!panel_is_hourly_unlimited($panel)) {
+            /* پنل ساعتی دیگر تعداد کاربر نمی‌فروشد؛ سقف هنگام فروش ست شده است. */
+            $rows[] = [btn('➕ شارژ / افزودن کاربر', 'pn:' . $panelId . ':users', null, 'success')];
+        }
     } else {
         $rows[] = [btn('🔑 تغییر رمز', 'pn:' . $panelId . ':pass', null, 'primary'),
                    btn('📱 دستگاه‌ها', 'pn:' . $panelId . ':sec', null, 'primary')];
@@ -14897,7 +14988,7 @@ function deliver_panel_order(array $order): array
         || !empty($payloadOrder['unlimited_users']));
     $unlimitedUsers = (int) ($payloadOrder['user_count'] ?? 0);
     $unlimitedUnit = (int) ($payloadOrder['per_user_price'] ?? 0);
-    $unlimitedMin = max(1, (int) ($payloadOrder['min_users'] ?? 1));
+    $unlimitedMin = 1;      // v3.23.0: «حداقل تعداد کاربر» حذف شد
     /* The order payload is the immutable economics snapshot.  Old orders have
        no mode, so they remain the legacy up-front product by design. */
     $unlimitedHourly = $isUnlimited
@@ -14920,8 +15011,10 @@ function deliver_panel_order(array $order): array
     /* قیمت و تعداد در payload سفارش snapshot هستند تا تغییر محصول پس از پرداخت
        به مبلغ/سقف فروخته‌شده اثر نگذارد. مدل v3.18.7 فقط دقیقه‌های اتصال تأییدشده
        را بعداً از کیف پول می‌گیرد؛ هیچ ظرفیت/ساعت نخست پیش‌فاکتور نمی‌شود. */
-    if ($isUnlimited && ($unlimitedUsers < $unlimitedMin || $unlimitedUsers > UNLIMITED_USERS_MAX
-        || $unlimitedUnit <= 0 || $unlimitedUsers > intdiv(PHP_INT_MAX, $unlimitedUnit)
+    /* v3.23.1 — نرخ صفر مجاز است (پنل رایگان) و تعداد کاربر دیگر از خریدار
+       پرسیده نمی‌شود؛ فقط عدد مثبت و تطابق مبلغ فاکتور بررسی می‌شود. */
+    if ($isUnlimited && ($unlimitedUsers < 1 || $unlimitedUsers > UNLIMITED_USERS_MAX
+        || $unlimitedUnit < 0 || ($unlimitedUnit > 0 && $unlimitedUsers > intdiv(PHP_INT_MAX, $unlimitedUnit))
         || $unlimitedExpected !== (int) $order['price'])) {
         return [false, 'اطلاعات تعداد کاربر یا نرخ ساعتی این سفارش نامعتبر است؛ با پشتیبانی تماس بگیرید.'];
     }
@@ -17130,12 +17223,33 @@ function handle_callback_inner(array $cb): void
             screen_product($chatId, $messageId, (int) ($parts[2] ?? 0));
             return;
         }
+        if ($what === 'now') {
+            /* v3.23.1 — خرید پنل نامحدود ساعتی بدون پرسیدن تعداد کاربر:
+               مستقیم به انتخاب نام کاربری؛ سقف با تنظیم ربات ست می‌شود. */
+            $productId = (int) ($parts[2] ?? 0);
+            $product = product_get($productId);
+            if ($product === null || (int) $product['active'] !== 1) {
+                Tg::show($chatId, $messageId, 'این محصول موجود نیست.',
+                    [[btn('« خرید پنل', 'menu:buy', null, 'danger')]]);
+                return;
+            }
+            if (!product_is_hourly_unlimited($product)) {
+                screen_unlimited_initial_users($chatId, $messageId, $uid, $productId);
+                return;
+            }
+            screen_username_choice($chatId, $messageId, $productId, 'buyu', unlimited_default_cap());
+            return;
+        }
         if ($what === 'users') {
             $productId = (int) ($parts[2] ?? 0);
             $product = product_get($productId);
             if ($product === null || (int) $product['active'] !== 1 || !product_is_unlimited($product)) {
                 Tg::show($chatId, $messageId, 'این پنل نامحدود فعال نیست.',
                     [[btn('« بازگشت', 'menu:buy', null, 'danger')]]);
+                return;
+            }
+            if (product_is_hourly_unlimited($product)) {
+                screen_username_choice($chatId, $messageId, $productId, 'buyu', unlimited_default_cap());
                 return;
             }
             screen_unlimited_initial_users($chatId, $messageId, $uid, $productId);
@@ -17147,8 +17261,14 @@ function handle_callback_inner(array $cb): void
                 Tg::show($chatId, $messageId, 'محصول پیدا نشد.', home_kb($uid));
                 return;
             }
-            /* callback قدیمی یا دستی نباید پنل نامحدود را بدون تعداد کاربر بسازد. */
+            /* callback قدیمی یا دستی نباید پنل نامحدود را بدون تعداد کاربر بسازد؛
+               فقط پنل ساعتی است که تعداد کاربر ندارد. */
             if (product_is_unlimited($product)) {
+                if (product_is_hourly_unlimited($product)) {
+                    screen_username_choice($chatId, $messageId, (int) $product['id'], 'buyu',
+                        unlimited_default_cap());
+                    return;
+                }
                 screen_unlimited_initial_users($chatId, $messageId, $uid, (int) $product['id']);
                 return;
             }
@@ -17581,7 +17701,7 @@ function handle_callback_inner(array $cb): void
             screen_trial($chatId, $messageId, $uid);
             return;
         }
-        if ($mode === 'buyu') {
+        if ($mode === 'buyu' && !product_is_hourly_unlimited($product ?? [])) {
             [$countOk, $countWhy] = unlimited_user_count_check($product, $unlimitedUsers);
             if (!$countOk) {
                 Tg::answer($cbId, strip_tags($countWhy), true);
