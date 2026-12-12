@@ -312,14 +312,14 @@ function wiz_finish(int $uid, array $data): void
                 return;
             }
             $perUser = (int) ($values['per_user_price'] ?? 0);
-            /* No fixed hourly/capacity rent exists in v3.18.7 online-time sales. */
-            $fixedHourly = 0;
+            /* v3.23.2 — اجارهٔ ساعتی خودِ پنل، جدا از نرخ هر کاربرِ آنلاین. */
+            $fixedHourly = max(0, (int) ($values['hourly_price'] ?? 0));
             $deviceLimit = max(0, (int) ($values['device_limit'] ?? 0));
             /* «حداقل تعداد کاربر» حذف شد — پایین‌ترین تعداد را خود خریدار انتخاب می‌کند. */
             $minUsers = 1;
             $minBalance = (int) ($values['min_balance'] ?? 0);
             $prepaid = max(0, (int) ($values['prepaid_amount'] ?? 0));
-            if ($perUser < 0 || $minBalance < 0 || $prepaid < 0) {
+            if ($perUser < 0 || $fixedHourly < 0 || $minBalance < 0 || $prepaid < 0) {
                 Tg::send($uid, '❌ قیمت ساعتی نمی‌تواند منفی باشد (۰ یعنی پنل رایگان)؛ حداقل موجودی و پیش‌پرداخت هم نمی‌توانند منفی باشند.',
                     [[btn('➕ محصول نامحدود', 'ad:cat:' . $catId . ':new:unlimited', null, 'success')]]);
                 return;
@@ -351,9 +351,12 @@ function wiz_finish(int $uid, array $data): void
                 . ($values['emoji'] ?: '♾️') . ' <b>' . e((string) $values['name']) . "</b>\n"
                 . '🔌 پنل: ' . e((string) $panelRow['name']) . "\n"
                 . '🎭 نقش: ' . e($roleName !== '' ? $roleName : (string) $roleId) . "\n"
+                . ($fixedHourly > 0
+                    ? '🏷 قیمت ساعتی خودِ پنل: <b>' . money($fixedHourly) . "</b> در ساعت\n"
+                    : "🏷 قیمت ساعتی خودِ پنل: <b>ندارد</b>\n")
                 . ($perUser > 0
-                    ? '⏱ قیمت ساعتی پنل: <b>' . money($perUser) . " برای هر کاربرِ آنلاین</b>\n"
-                    : "⏱ قیمت ساعتی پنل: <b>رایگان</b> ✅\n")
+                    ? '👤 قیمت ساعتی هر کاربرِ آنلاین: <b>' . money($perUser) . "</b> در ساعت\n"
+                    : "👤 قیمت هر کاربرِ آنلاین: <b>رایگان</b> ✅\n")
                 . ($prepaid > 0
                     ? '💳 پیش‌پرداخت پنل: <b>' . money($prepaid) . "</b>\n" : '')
                 . ($tagline !== '' ? '🧩 توضیح: ' . e($tagline) . "\n" : '')

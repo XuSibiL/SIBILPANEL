@@ -164,9 +164,13 @@ $supportKb = flat_callbacks317(console_kb(301));
 $managerKb = flat_callbacks317(console_kb(302));
 $ownerKb = flat_callbacks317(console_kb(111));
 $coownerKb = flat_callbacks317(console_kb(303));
-check317(count($financeKb) === 2 && in_array('ad:receipts', $financeKb, true)
-    && !in_array('ad:finance', $financeKb, true) && !in_array('ad:users', $financeKb, true),
-    'finance console has only receipt review and user-home return', implode(',', $financeKb));
+/* v3.23.2 — ناوبری در کیبورد پایین: اداری‌ها جدا از دکمه‌های کارِ منو حساب می‌شوند */
+$navCbs = ['nav:back:ad', 'ad:home', 'ad:root'];
+$financeWork = array_values(array_diff($financeKb, $navCbs));
+check317(count($financeWork) >= 1 && in_array('ad:receipts', $financeWork, true)
+    && !in_array('ad:finance', $financeWork, true) && !in_array('ad:users', $financeWork, true)
+    && count(array_intersect($navCbs, $financeKb)) === 2,
+    'finance console has only receipt review plus keyboard navigation', implode(',', $financeKb));
 check317(in_array('ad:users', $supportKb, true) && in_array('ad:stats', $supportKb, true)
     && !in_array('ad:finance', $supportKb, true), 'support console omits financial controls');
 check317(in_array('ad:panel', $managerKb, true) && in_array('ad:ops:logs', $managerKb, true)

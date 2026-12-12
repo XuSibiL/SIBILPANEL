@@ -43,7 +43,7 @@ function ui_calls(string $method): array
 }
 
 echo "\n== colors: stable and semantic ==\n";
-oku(ui_style_for('🛒 خرید پنل', 'menu:buy') === 'danger', 'buy button is red');
+oku(ui_style_for('🛒 خرید پنل', 'menu:buy') === 'primary', 'buy button is blue, never glass');
 oku(ui_style_for('🗑 حذف پنل', 'ad:del:1') === 'danger', 'delete button is red');
 oku(ui_style_for('⏸ تعلیق پنل', 'ad:susp:1') === 'danger', 'suspend button is red');
 oku(ui_style_for('⚙️ تنظیمات ربات', 'ad:settings') === 'primary', 'settings button is blue');
@@ -272,8 +272,12 @@ handle_callback_inner(['id' => '', 'from' => ['id' => $owner, 'first_name' => 'm
     'message' => ['chat' => ['id' => $owner, 'type' => 'private'], 'message_id' => 0],
     'data' => 'ad:panels']);
 $subKb = json_encode(Tg::$outbox, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '';
-oku(str_contains($subKb, 'ad:root'), 'admin sub-page has the jump-to-admin-menu button');
-oku(str_contains($subKb, 'nav:back:ad'), 'admin sub-page has the one-step-back button');
+/* v3.23.2 — ناوبری از داخل متن برداشته شد و به کیبورد پایین رفت */
+$adminKeyboard = json_encode(console_kb($owner), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '';
+oku(str_contains($adminKeyboard, 'ad:root'), 'bottom keyboard has the jump-to-admin-menu button');
+oku(str_contains($adminKeyboard, 'nav:back:ad'), 'bottom keyboard has the one-step-back button');
+oku(!str_contains($subKb, 'ad:root') && !str_contains($subKb, 'nav:back:ad'),
+    'admin sub-page keeps navigation out of the message body');
 Tg::$outbox = [];
 handle_callback_inner(['id' => '', 'from' => ['id' => $owner, 'first_name' => 'm'],
     'message' => ['chat' => ['id' => $owner, 'type' => 'private'], 'message_id' => 0],
@@ -291,7 +295,8 @@ handle_callback_inner(['id' => '', 'from' => ['id' => $owner, 'first_name' => 'm
     'data' => 'ad:panels']);
 $adm = json_encode(Tg::$outbox, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '';
 oku(str_contains($adm, 'rich_message'), 'an admin sub-page renders its buttons inside the message');
-oku(str_contains($adm, 'ad:root'), 'the jump-to-admin-menu button survives the conversion');
+oku(!str_contains($adm, 'ad:root') && !str_contains($adm, 'nav:back:ad'),
+    'in-message admin buttons never carry the navigation row any more');
 
 echo "\n== v3.23.1: broken HTML can never kill a screen ==\n";
 oku(tg_balance_html('سلام <b>پنل') === 'سلام <b>پنل</b>', 'unclosed bold is closed');
@@ -306,7 +311,7 @@ oku(tg_balance_html($homeRaw) === $homeRaw, 'home screen needs no HTML repair');
 echo "\n== nothing else broke ==\n";
 oku(function_exists('pdf_card'), 'PDF card engine still loaded');
 oku(function_exists('hourly_engine_tick'), 'hourly engine still loaded');
-oku(PANEL_VERSION === '3.23.1', 'version is 3.23.1');
+oku(PANEL_VERSION === '3.23.2', 'version is 3.23.2');
 
 echo "\n$pass passed, $fail failed\n";
 exit($fail === 0 ? 0 : 1);

@@ -189,7 +189,9 @@ screen_product($buyUid = 990501, null, $buyProduct);
 $buyRaw = (string) json_encode(Tg::$outbox, JSON_UNESCAPED_UNICODE);
 okhu(str_contains($buyRaw, 'buy:now:' . $buyProduct), 'hourly product shows a single buy button');
 okhu(!str_contains($buyRaw, 'buy:users:' . $buyProduct), 'hourly product has no user-count button');
-okhu(str_contains($buyRaw, 'قیمت ساعتی پنل'), 'product page prints the hourly price line');
+okhu(str_contains($buyRaw, 'اجارهٔ پنل') || str_contains($buyRaw, 'قیمت ساعتی خودِ پنل'),
+    'product page prints the panel rent line');
+okhu(str_contains($buyRaw, 'قیمت ساعتی هر کاربرِ آنلاین'), 'product page prints the per-user hourly line');
 okhu(str_contains($buyRaw, 'پیش‌پرداخت پنل'), 'product page prints the prepaid line');
 okhu(!str_contains($buyRaw, 'حداقل'), 'product page has no minimum-user line');
 

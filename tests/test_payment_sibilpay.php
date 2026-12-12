@@ -93,8 +93,18 @@ $mode='normal';$po=so();$pr=pay_start($po,'sibilpay');$pp=pay_get((int)$pr['paym
 set_put('pay_sibilpay_endpoint','https://other.example.com');set_put('pay_sibilpay_key','sibil_pay_live_OTHER');$before=count($calls);pay_sibil_process($pp,true);$profile=$calls[$before][0];oks($profile['base']==='https://pay.example.com:2053/api/v1'&&$profile['api_key']==='sibil_pay_live_TEST','site/key changes preserve original invoice connection');
 set_put('pay_sibilpay_endpoint','https://pay.example.com:2053');set_put('pay_sibilpay_key','sibil_pay_live_TEST');
 set_put('ui_rich_buttons','0');Tg::$outbox=[];screen_pay_gateway(1,null,'sibilpay');$msg=Tg::$outbox[count(Tg::$outbox)-1][1];$kb=$msg['reply_markup']['inline_keyboard'];$cbs=ui_test_buttons($msg);
-$hasRoot=in_array('ad:root',$cbs,true)&&in_array('nav:back:ad',$cbs,true);
-oks(count($cbs)===8&&!in_array('ad:pay:sibilpay:key2',$cbs,true)&&!in_array('ad:pay:sibilpay:daily',$cbs,true)&&!in_array('ad:pay:sibilpay:test',$cbs,true),'admin UI exactly six requested controls plus the two back buttons');
+/* v3.23.2 — «بازگشت» و «منوی مدیریت» به کیبورد پایین رفتند: صفحهٔ مدیریت
+   فقط دکمه‌های کارِ خودش را دارد و ناوبری در کیبورد پایین است. */
+$keyboardCbs=[];
+foreach (console_kb(primary_owner_id()) as $krow) {
+    foreach ($krow as $kbtn) { $keyboardCbs[]=(string)($kbtn['callback_data']??''); }
+}
+oks(in_array('nav:back:ad',$keyboardCbs,true)&&in_array('ad:root',$keyboardCbs,true),
+    'bottom keyboard owns back and manage-home');
+oks(count($cbs)===6&&!in_array('ad:root',$cbs,true)&&!in_array('nav:back:ad',$cbs,true)
+    &&!in_array('ad:pay:sibilpay:key2',$cbs,true)&&!in_array('ad:pay:sibilpay:daily',$cbs,true)
+    &&!in_array('ad:pay:sibilpay:test',$cbs,true),
+    'admin UI exactly six requested controls, no inline navigation buttons');
 oks(str_contains($msg['text'],'@sibilpay')&&!str_contains($msg['text'],'sibil_pay_live_TEST'),'requested tutorial shown without revealing credential');
 wiz_finish(1,['flow'=>'gwfield','ctx'=>['gw'=>'sibilpay','field'=>'cashback'],'values'=>['value'=>'101']]);oks(gw_cashback('sibilpay')===7,'cashback above 100 rejected');
 set_put('pay_sibilpay_on','0');wiz_finish(1,['flow'=>'gwfield','ctx'=>['gw'=>'sibilpay','field'=>'key'],'values'=>['value'=>" sibil_pay_live_NEW\nKEY "]]);oks(!gw_on('sibilpay')&&gw_key('sibilpay')==='sibil_pay_live_NEWKEY','saving key normalizes formatting but does not auto-enable gateway');

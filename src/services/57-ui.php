@@ -20,7 +20,8 @@ const UI_GREEN = 'success';
 /** واژه‌هایی که دکمه‌شان قرمز است (خرید، حذف، تعلیق، لغو…) */
 function ui_danger_text(string $text): bool
 {
-    foreach (['خرید', 'حذف', 'تعلیق', 'لغو', 'انصراف', 'مسدود', 'ریست', 'بازنشانی',
+    /* v3.23.2 — «خرید» عمل مخرب نیست و نباید قرمز/شیشه‌ای شود. */
+    foreach (['حذف', 'تعلیق', 'لغو', 'انصراف', 'مسدود', 'ریست', 'بازنشانی',
                  'پاک', 'غیرفعال', 'توقف', 'بستن'] as $word) {
         if (mb_strpos($text, $word) !== false) {
             return true;
@@ -81,10 +82,8 @@ function ui_reply_rows(array $inlineRows): array
             /* رنگ دکمه‌های کیبورد پایین: تلگرام آن را فقط برای کاربر پریمیوم
                نشان می‌دهد و برای بقیه همان دکمهٔ سفید/معمولی می‌ماند — دقیقاً
                همان چیزی که خواسته شد. */
-            $style = (string) ($button['style'] ?? '');
-            if (in_array($style, [UI_BLUE, UI_RED, UI_GREEN], true)) {
-                $item['style'] = $style;
-            }
+            /* کیبورد پایین هم یک‌دست آبی می‌ماند */
+            $item['style'] = UI_BLUE;
             $line[] = $item;
         }
         if ($line !== []) {
@@ -189,6 +188,12 @@ function ui_text_to_data(int $uid, string $text): string
     /* هر دکمه‌ای که «بازگشت/خانه/منو» دارد، در هر بخشی که هستیم، یک قدم
        عقب می‌رود — همان چیزی که از «بازگشت» انتظار می‌رود. */
     if (mb_strpos($key, 'بازگشت') !== false || $key === 'خانه' || $key === 'منو') {
+        /* داخل پنل مدیریت، «بازگشت» باید در همان بخش یک قدم عقب برود
+           (پشتهٔ جدا) — نه اینکه به منوی کاربری بپرد. */
+        $state = $uid > 0 ? nav_state($uid) : ['ad' => []];
+        if (($state['ad'] ?? []) !== [] && !in_array('home', $state['ad'], true)) {
+            return 'nav:back:ad';
+        }
         return 'nav:back';
     }
     return '';
@@ -235,9 +240,9 @@ function ui_rich_blocks(array $inlineRows): array
                 continue;
             }
             $item = ['text' => $text];
-            $style = (string) ($button['style'] ?? UI_BLUE);
-            $item['style'] = in_array($style, [UI_BLUE, UI_RED, UI_GREEN, 'link'], true)
-                ? $style : UI_BLUE;
+            /* v3.23.2 — همهٔ دکمه‌های داخل پیام یک رنگِ توپر دارند (آبی)؛
+               قرمز/سبزِ کم‌رنگ همان «دکمهٔ شیشه‌ای» بود که نباید بماند. */
+            $item['style'] = UI_BLUE;
             if (isset($button['callback_data'])) {
                 $item['callback_data'] = (string) $button['callback_data'];
             } elseif (isset($button['url'])) {
@@ -454,7 +459,7 @@ function ui_inline_nodes(string $line): string|array|null
         return '';
     }
     if (count($nodes) === 1 && is_string($nodes[0])) {
-        return str_replace('\n', ' ', $nodes[0]);
+        return str_replace("\n", ' ', $nodes[0]);
     }
     return $nodes;
 }

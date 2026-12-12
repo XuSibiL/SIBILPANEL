@@ -96,7 +96,18 @@ function console_home_text(?int $uid = null): string
         . 'یک بخش را انتخاب کنید:';
 }
 
+/**
+ * v3.23.2 — ناوبری پنل مدیریت در کیبورد پایین (نه داخل متن).
+ * هر منویی که باشد، این دو دکمه همیشه پایین کیبورد هستند.
+ */
 function console_kb(?int $uid = null): array
+{
+    $rows = console_menu_rows($uid);
+    $rows[] = [btn('⬅️ بازگشت', 'nav:back:ad'), btn('🏠 منوی مدیریت', 'ad:root')];
+    return kb_clean($rows);
+}
+
+function console_menu_rows(?int $uid = null): array
 {
     $uid = console_actor_id($uid);
     if (report_required()) {
@@ -461,8 +472,10 @@ function screen_category(int|string $chat, ?int $messageId, int $catId): void
             . e($product['name']) . "</b>\n";
         if (product_is_unlimited($product)) {
             if (product_is_hourly_unlimited($product)) {
-                $text .= '   ♾️ اتصال‌محور · ⏱ قیمت ساعتی پنل: '
-                    . (unlimited_user_price($product) > 0 ? money(unlimited_user_price($product)) : 'رایگان')
+                $text .= '   ♾️ اتصال‌محور · 🏷 اجارهٔ پنل: '
+                    . ((int) $product['hourly_price'] > 0 ? money((int) $product['hourly_price']) . '/ساعت' : 'رایگان')
+                    . ' · 👤 هر کاربر: '
+                    . (unlimited_user_price($product) > 0 ? money(unlimited_user_price($product)) . '/ساعت' : 'رایگان')
                     . (product_prepaid_amount($product) > 0
                         ? ' · 💳 پیش‌پرداخت ' . money(product_prepaid_amount($product)) : '')
                     . "\n\n";
@@ -515,8 +528,10 @@ function screen_product_admin(int|string $chat, ?int $messageId, int $productId)
             . '♾️ <b>نوع فروش: پنل نامحدود بر پایهٔ تعداد کاربر'
                 . ($hourlyUnlimited ? ' با صورتحساب ساعتی' : ' (روش قدیمی)') . '</b>' . "\n"
             . ($hourlyUnlimited
-                ? ('💵 نرخ هر کاربرِ آنلاین / ساعت: <b>' . money(unlimited_user_price($product)) . "</b>\n"
-                    . '<i>ربات فقط اتصال زندهٔ node را دقیقه‌ای ثبت می‌کند؛ ظرفیت و کاربر آفلاین رایگان است و تسویه هر ساعت انجام می‌شود.</i>' . "\n")
+                ? ('🏷 قیمت ساعتی خودِ پنل: <b>'
+                        . ((int) $product['hourly_price'] > 0 ? money((int) $product['hourly_price']) : 'رایگان') . "</b>\n"
+                    . '👤 قیمت ساعتی هر کاربرِ آنلاین: <b>' . money(unlimited_user_price($product)) . "</b>\n"
+                    . '<i>اجارهٔ پنل هر ساعت و نرخ کاربر فقط در ساعت‌های آنلاین حساب می‌شود؛ تسویه هر ساعت انجام می‌شود.</i>' . "\n")
                 : ('💵 قیمت هر کاربر: <b>' . money(unlimited_user_price($product)) . "</b>\n"
                     . '<i>این محصول/فروش‌های قبلی با مدل پیش‌پرداخت حفظ شده‌اند.</i>' . "\n"))
             . '💰 پیش‌پرداخت اولیهٔ پنل: <b>'
@@ -532,7 +547,8 @@ function screen_product_admin(int|string $chat, ?int $messageId, int $productId)
             . role_title((int) $product['panel_id'], (int) $product['role_id']) . "\n\n"
             . UNLIMITED_ROLE_GUIDE;
         $rows = [
-            [btn($hourlyUnlimited ? '💵 نرخ هر کاربرِ آنلاین / ساعت' : '💵 قیمت هر کاربر', "ad:pf:$productId:peruser"),
+            ...($hourlyUnlimited ? [[btn('🏷 قیمت ساعتی خودِ پنل', "ad:pf:$productId:hourly", null, 'primary')]] : []),
+            [btn($hourlyUnlimited ? '👤 نرخ هر کاربرِ آنلاین / ساعت' : '💵 قیمت هر کاربر', "ad:pf:$productId:peruser"),
              btn('💰 پیش‌پرداخت اولیه', "ad:pf:$productId:prepaid")],
             ...($hourlyUnlimited ? [[btn('💰 حداقل موجودی', "ad:pf:$productId:minbal"),
                 btn('📱 دستگاه', "ad:pf:$productId:devices")]] : [[btn('📱 دستگاه', "ad:pf:$productId:devices")]]),
@@ -591,7 +607,7 @@ const PRODUCT_FIELDS = [
     'name'      => ['نام محصول', 'text', 'name'],
     'emoji'     => ['ایموجی', 'text', 'emoji'],
     'tagline'   => ['توضیح تکمیلی/نوع تانل (خالی = حذف)', 'text', 'note'],
-    'hourly'    => ['قیمت ساعتی هر کاربرِ آنلاین (تومان/ساعت) — 0 = قیمت ساعتی ندارد (رایگان)', 'int', 'hourly_price'],
+    'hourly'    => ['قیمت ساعتی خودِ پنل (اجاره، تومان/ساعت) — 0 = بدون اجاره', 'int', 'hourly_price'],
     'pergb'     => ['قیمت هر گیگ مصرف (تومان)', 'int', 'per_gb_price'],
     'peruser'   => ['نرخ هر کاربرِ آنلاین پنل نامحدود (تومان در ساعت)', 'int', 'per_user_price'],
     /* «حداقل تعداد کاربر» حذف شد: از این نسخه کاربر پایین‌ترین تعداد را خودش انتخاب می‌کند. */

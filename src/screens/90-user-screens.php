@@ -170,7 +170,8 @@ function hourly_unlimited_product_detail_text(array $product): string
         $title .= ' { ' . e($tagline) . ' }';
     }
     $devices = max(0, (int) ($product['device_limit'] ?? 0));
-    $perUser = unlimited_user_price($product);          // ۰ = پنل رایگان
+    $perUser = unlimited_user_price($product);              // ۰ = کاربر آنلاین رایگان
+    $rent = max(0, (int) ($product['hourly_price'] ?? 0));  // اجارهٔ ساعتی خودِ پنل
     $prepaid = product_prepaid_amount($product);
     $minBal = max(0, (int) ($product['min_balance'] ?? 0));
     $monthly = unlimited_monthly_user_equivalent($product);
@@ -182,9 +183,12 @@ function hourly_unlimited_product_detail_text(array $product): string
         . '📱 دستگاه هر کاربر: <b>' . fa_digits($devices) . "</b> دستگاه\n"
         . '⏳ اعتبار پنل: <b>بدون انقضا ♾️</b>' . "\n"
         . '➖➖➖➖➖➖➖➖' . "\n"
+        . ($rent > 0
+            ? '🏷 قیمت ساعتی خودِ پنل: <b>' . toman_short($rent) . "</b> در ساعت\n"
+            : '🏷 اجارهٔ پنل: <b>رایگان</b> ✅' . "\n")
         . ($perUser > 0
-            ? '⏱ قیمت ساعتی پنل: <b>' . toman_short($perUser) . "</b> برای هر کاربرِ آنلاین\n"
-            : '⏱ قیمت ساعتی پنل: <b>رایگان</b> ✅' . "\n")
+            ? '👤 قیمت ساعتی هر کاربرِ آنلاین: <b>' . toman_short($perUser) . "</b> در ساعت\n"
+            : '👤 هزینهٔ هر کاربرِ آنلاین: <b>رایگان</b> ✅' . "\n")
         . ($prepaid > 0
             ? '💳 پیش‌پرداخت پنل: <b>' . toman_short($prepaid) . "</b>\n"
             : '💳 پیش‌پرداخت پنل: <b>ندارد</b>' . "\n")
@@ -195,13 +199,13 @@ function hourly_unlimited_product_detail_text(array $product): string
             : '')
         . "\n"
         . ($perUser > 0
-            ? ('🔋 <b>پرداخت به‌اندازهٔ مصرف:</b> اجارهٔ ظرفیت نداری؛ ربات فقط وقتی اتصال زندهٔ یک کاربر را '
-                . 'از node پاسارگارد تأیید کند همان ساعت را حساب می‌کند. زمان آفلاین هزینه ندارد.\n'
+            ? ('🔋 <b>پرداخت به‌اندازهٔ مصرف:</b> فقط وقتی اتصال زندهٔ یک کاربر از node پاسارگارد تأیید شود '
+                . "همان ساعت حساب می‌شود. زمان آفلاین هزینه ندارد.\n"
                 . ($prepaid > 0
-                    ? '💳 اول از <b>پیش‌پرداخت پنل</b> کم می‌شود؛ تا وقتی پیش‌پرداخت باقی است کیف پولت دست نمی‌خورد.'
-                        . ' هر بار کسر، گزارشش در گروه گزارشات ثبت می‌شود.'
+                    ? '💳 اول از <b>پیش‌پرداخت پنل</b> کم می‌شود؛ تا وقتی پیش‌پرداخت باقی است کیف پولت دست نمی‌خورد. '
+                        . 'هر بار کسر، گزارشش در گروه گزارشات ثبت می‌شود.'
                     : '💳 مصرف مستقیم از کیف پول کسر می‌شود.'))
-            : ('🎁 <b>این پنل رایگان است:</b> هیچ نرخ ساعتی روی آن تعریف نشده و بابت مصرف هم چیزی از کیف پولت کم نمی‌شود.'));
+            : ('🎁 <b>این پنل رایگان است:</b> نه اجارهٔ پنل دارد و نه نرخ کاربر؛ بابت مصرف چیزی از کیف پولت کم نمی‌شود.'));
 }
 
 function product_detail_text(array $product): string
@@ -541,11 +545,13 @@ function screen_unlimited_initial_users(int|string $chat, ?int $messageId, int $
     $minBal = max(0, (int) ($product['min_balance'] ?? 0));
     ui_show($chat, $messageId,
         '👥 <b>چند کاربر می‌خواهی؟</b>' . "\n\n"
-        . 'فقط عدد را بفرست — هر تعدادی که بخواهی، <b>بدون سقف</b>.\n'
+        . "فقط عدد را بفرست — هر تعدادی که بخواهی، <b>بدون سقف</b>.\n"
         . ($hourly
             ? (($perUser > 0
                     ? '⏱ قیمت ساعتی پنل: <b>' . money($perUser) . "</b> برای هر کاربرِ آنلاین\n"
                     : '⏱ قیمت ساعتی پنل: <b>رایگان</b> ✅' . "\n")
+                . (max(0, (int) ($product['hourly_price'] ?? 0)) > 0
+                    ? '🏷 اجارهٔ ساعتی پنل: <b>' . money((int) $product['hourly_price']) . "</b> در ساعت\n" : '')
                 . ($prepaid > 0
                     ? '💳 پیش‌پرداخت پنل: <b>' . money($prepaid) . "</b> — اول از همین مبلغ کم می‌شود\n"
                     : '')
@@ -607,15 +613,20 @@ function start_panel_order(int $uid, int|string $chat, ?int $messageId, int $pro
             'user_count' => $unlimitedUsers,
             'per_user_price' => unlimited_user_price($product),
             'min_users' => unlimited_min_users($product),
+            /* v3.23.2 — اجارهٔ ساعتیِ خودِ پنل، snapshot همین لحظه */
+            'panel_hourly_price' => max(0, (int) ($product['hourly_price'] ?? 0)),
         ];
         $order = create_order($uid, 'panel', $price, $productId, $payload);
         $breakdown = '♾️ ' . e((string) $product['name']) . "\n"
-            . '👥 تعداد کاربر: <b>' . fa_digits($unlimitedUsers) . "</b>\n";
+            . ($hourly ? '' : '👥 تعداد کاربر: <b>' . fa_digits($unlimitedUsers) . "</b>\n");
         if ($hourly) {
             $breakdown .= '💵 فعال‌سازی ظرفیت: <b>رایگان</b>' . "\n"
+                . (max(0, (int) ($product['hourly_price'] ?? 0)) > 0
+                    ? '🏷 اجارهٔ ساعتی پنل: ' . money((int) $product['hourly_price']) . ' در ساعت' . "\n"
+                    : '🏷 اجارهٔ ساعتی پنل: <b>رایگان</b> ✅' . "\n")
                 . (unlimited_user_price($product) > 0
-                    ? '⏱ قیمت ساعتی پنل: ' . money(unlimited_user_price($product)) . ' برای هر کاربرِ آنلاین' . "\n"
-                    : '⏱ قیمت ساعتی پنل: <b>رایگان</b> ✅' . "\n")
+                    ? '👤 نرخ هر کاربرِ آنلاین: ' . money(unlimited_user_price($product)) . ' در ساعت' . "\n"
+                    : '👤 نرخ هر کاربرِ آنلاین: <b>رایگان</b> ✅' . "\n")
                 . (product_prepaid_amount($product) > 0
                     ? '💳 پیش‌پرداخت: ' . money(product_prepaid_amount($product)) . "\n" : '')
                 . '<i>فقط ساعت‌های اتصال زنده حساب می‌شود؛ اول از پیش‌پرداخت، بعد از کیف پول.</i>' . "\n";
@@ -1658,9 +1669,12 @@ function screen_panel_detail(int|string $chat, ?int $messageId, int $panelId): v
         if ($hourlyUnlimited) {
             $lastSettlement = DB::one('SELECT * FROM unlimited_online_settlements WHERE panel_id=? '
                 . "AND status='settled' ORDER BY hour_at DESC LIMIT 1", [(int) $panel['id']]);
-            $text .= unlimited_online_hourly_rate($panel) > 0
-                ? ('⏱ قیمت ساعتی پنل: ' . money(unlimited_online_hourly_rate($panel)) . " برای هر کاربرِ آنلاین\n")
-                : ('⏱ قیمت ساعتی پنل: <b>رایگان</b> ✅' . "\n")
+            $text .= ((int) ($panel['hourly_price'] ?? 0) > 0
+                    ? ('🏷 اجارهٔ ساعتی پنل: ' . money((int) $panel['hourly_price']) . " در ساعت\n")
+                    : ('🏷 اجارهٔ ساعتی پنل: <b>رایگان</b> ✅' . "\n"))
+                . (unlimited_online_hourly_rate($panel) > 0
+                    ? ('👤 نرخ هر کاربرِ آنلاین: ' . money(unlimited_online_hourly_rate($panel)) . " در ساعت\n")
+                    : ('👤 نرخ هر کاربرِ آنلاین: <b>رایگان</b> ✅' . "\n"))
                 . '⏱ ثبت اتصال: دقیقه‌به‌دقیقه · تسویه: هر ساعت یک گزارش تجمیعی' . "\n"
                 . '🔻 حداقل شارژ ظرفیت: ' . fa_digits(panel_unlimited_min_users($panel)) . " کاربر\n";
             if ($lastSettlement !== null) {

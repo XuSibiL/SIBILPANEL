@@ -21,7 +21,7 @@
 
 declare(strict_types=1);
 
-const PANEL_VERSION = '3.23.1';
+const PANEL_VERSION = '3.23.2';
 const IRAN_OFFSET   = 3.5 * 3600;
 const DAY           = 86400;
 
@@ -1029,6 +1029,7 @@ CREATE TABLE IF NOT EXISTS unlimited_hour_settlements (
     window_at     INTEGER NOT NULL,
     active_users  INTEGER NOT NULL DEFAULT 0,
     hourly_price  INTEGER NOT NULL DEFAULT 0,
+    rent_amount   INTEGER NOT NULL DEFAULT 0,
     amount        INTEGER NOT NULL DEFAULT 0,
     status        TEXT    NOT NULL DEFAULT 'pending',
     prepaid_amount INTEGER NOT NULL DEFAULT 0,
@@ -1195,7 +1196,8 @@ function db_bootstrap(): void
                         'created_at' => 'INTEGER DEFAULT 0',
                         'max_users' => 'INTEGER DEFAULT 0'],
         'unlimited_hour_settlements' => ['prepaid_amount' => 'INTEGER NOT NULL DEFAULT 0',
-                        'wallet_amount' => 'INTEGER NOT NULL DEFAULT 0'],
+                        'wallet_amount' => 'INTEGER NOT NULL DEFAULT 0',
+                        'rent_amount' => 'INTEGER NOT NULL DEFAULT 0'],
         'receipts'  => ['card_chat' => 'TEXT', 'card_msg' => 'INTEGER DEFAULT 0'],
         'users'     => ['kyc_level' => 'INTEGER DEFAULT 0', 'kyc_phone' => 'TEXT',
                         'phone' => 'TEXT',
@@ -2439,6 +2441,11 @@ function nav_back_target(int $uid, string $scope = 'user'): string
     while ($prev !== '' && nav_is_action($prev) && $guard++ < 12) {
         $prev = nav_back($uid, $scope);
     }
+    /* v3.23.2 — «بازگشت»ِ بی‌اثر حذف شد: اگر مقصد همان صفحه‌ای است که الان
+       روی نمایشگر است، یک قدم دیگر عقب برو (قبلاً یک لمس هدر می‌رفت). */
+    while ($prev !== '' && $prev === $current && $guard++ < 24) {
+        $prev = nav_back($uid, $scope);
+    }
     if ($scope !== 'ad' && $prev !== '' && nav_section($prev) !== nav_section($current)) {
         $sectionHome = nav_section_home($current);
         $prev = ($sectionHome === '' || $sectionHome === $current) ? 'home' : $sectionHome;
@@ -2617,8 +2624,9 @@ function kb_ensure_back(?array $rows): ?array
                 $kept[] = $cleanRow;
             }
         }
-        $kept[] = [btn('🏠 منوی مدیریت', 'ad:root', null, UI_BLUE),
-                   btn('⬅️ بازگشت به عقب', 'nav:back:ad', null, UI_BLUE)];
+        /* v3.23.2 — «بازگشت» و «منوی مدیریت» از داخل متن برداشته شدند و به
+           کیبورد پایین رفتند (خواستهٔ مالک: دکمه‌های ناوبری توی متن نباشند).
+           صفحه‌های داخل پنل مدیریت فقط دکمه‌های کارِ خودشان را دارند. */
         return $kept;
     }
 
@@ -2771,7 +2779,8 @@ const UI_GREEN = 'success';
 /** واژه‌هایی که دکمه‌شان قرمز است (خرید، حذف، تعلیق، لغو…) */
 function ui_danger_text(string $text): bool
 {
-    foreach (['خرید', 'حذف', 'تعلیق', 'لغو', 'انصراف', 'مسدود', 'ریست', 'بازنشانی',
+    /* v3.23.2 — «خرید» عمل مخرب نیست و نباید قرمز/شیشه‌ای شود. */
+    foreach (['حذف', 'تعلیق', 'لغو', 'انصراف', 'مسدود', 'ریست', 'بازنشانی',
                  'پاک', 'غیرفعال', 'توقف', 'بستن'] as $word) {
         if (mb_strpos($text, $word) !== false) {
             return true;
@@ -2832,10 +2841,8 @@ function ui_reply_rows(array $inlineRows): array
             /* رنگ دکمه‌های کیبورد پایین: تلگرام آن را فقط برای کاربر پریمیوم
                نشان می‌دهد و برای بقیه همان دکمهٔ سفید/معمولی می‌ماند — دقیقاً
                همان چیزی که خواسته شد. */
-            $style = (string) ($button['style'] ?? '');
-            if (in_array($style, [UI_BLUE, UI_RED, UI_GREEN], true)) {
-                $item['style'] = $style;
-            }
+            /* کیبورد پایین هم یک‌دست آبی می‌ماند */
+            $item['style'] = UI_BLUE;
             $line[] = $item;
         }
         if ($line !== []) {
@@ -2940,6 +2947,12 @@ function ui_text_to_data(int $uid, string $text): string
     /* هر دکمه‌ای که «بازگشت/خانه/منو» دارد، در هر بخشی که هستیم، یک قدم
        عقب می‌رود — همان چیزی که از «بازگشت» انتظار می‌رود. */
     if (mb_strpos($key, 'بازگشت') !== false || $key === 'خانه' || $key === 'منو') {
+        /* داخل پنل مدیریت، «بازگشت» باید در همان بخش یک قدم عقب برود
+           (پشتهٔ جدا) — نه اینکه به منوی کاربری بپرد. */
+        $state = $uid > 0 ? nav_state($uid) : ['ad' => []];
+        if (($state['ad'] ?? []) !== [] && !in_array('home', $state['ad'], true)) {
+            return 'nav:back:ad';
+        }
         return 'nav:back';
     }
     return '';
@@ -2986,9 +2999,9 @@ function ui_rich_blocks(array $inlineRows): array
                 continue;
             }
             $item = ['text' => $text];
-            $style = (string) ($button['style'] ?? UI_BLUE);
-            $item['style'] = in_array($style, [UI_BLUE, UI_RED, UI_GREEN, 'link'], true)
-                ? $style : UI_BLUE;
+            /* v3.23.2 — همهٔ دکمه‌های داخل پیام یک رنگِ توپر دارند (آبی)؛
+               قرمز/سبزِ کم‌رنگ همان «دکمهٔ شیشه‌ای» بود که نباید بماند. */
+            $item['style'] = UI_BLUE;
             if (isset($button['callback_data'])) {
                 $item['callback_data'] = (string) $button['callback_data'];
             } elseif (isset($button['url'])) {
@@ -3205,7 +3218,7 @@ function ui_inline_nodes(string $line): string|array|null
         return '';
     }
     if (count($nodes) === 1 && is_string($nodes[0])) {
-        return str_replace('\n', ' ', $nodes[0]);
+        return str_replace("\n", ' ', $nodes[0]);
     }
     return $nodes;
 }
@@ -5873,7 +5886,8 @@ function hourly_unlimited_product_detail_text(array $product): string
         $title .= ' { ' . e($tagline) . ' }';
     }
     $devices = max(0, (int) ($product['device_limit'] ?? 0));
-    $perUser = unlimited_user_price($product);          // ۰ = پنل رایگان
+    $perUser = unlimited_user_price($product);              // ۰ = کاربر آنلاین رایگان
+    $rent = max(0, (int) ($product['hourly_price'] ?? 0));  // اجارهٔ ساعتی خودِ پنل
     $prepaid = product_prepaid_amount($product);
     $minBal = max(0, (int) ($product['min_balance'] ?? 0));
     $monthly = unlimited_monthly_user_equivalent($product);
@@ -5885,9 +5899,12 @@ function hourly_unlimited_product_detail_text(array $product): string
         . '📱 دستگاه هر کاربر: <b>' . fa_digits($devices) . "</b> دستگاه\n"
         . '⏳ اعتبار پنل: <b>بدون انقضا ♾️</b>' . "\n"
         . '➖➖➖➖➖➖➖➖' . "\n"
+        . ($rent > 0
+            ? '🏷 قیمت ساعتی خودِ پنل: <b>' . toman_short($rent) . "</b> در ساعت\n"
+            : '🏷 اجارهٔ پنل: <b>رایگان</b> ✅' . "\n")
         . ($perUser > 0
-            ? '⏱ قیمت ساعتی پنل: <b>' . toman_short($perUser) . "</b> برای هر کاربرِ آنلاین\n"
-            : '⏱ قیمت ساعتی پنل: <b>رایگان</b> ✅' . "\n")
+            ? '👤 قیمت ساعتی هر کاربرِ آنلاین: <b>' . toman_short($perUser) . "</b> در ساعت\n"
+            : '👤 هزینهٔ هر کاربرِ آنلاین: <b>رایگان</b> ✅' . "\n")
         . ($prepaid > 0
             ? '💳 پیش‌پرداخت پنل: <b>' . toman_short($prepaid) . "</b>\n"
             : '💳 پیش‌پرداخت پنل: <b>ندارد</b>' . "\n")
@@ -5898,13 +5915,13 @@ function hourly_unlimited_product_detail_text(array $product): string
             : '')
         . "\n"
         . ($perUser > 0
-            ? ('🔋 <b>پرداخت به‌اندازهٔ مصرف:</b> اجارهٔ ظرفیت نداری؛ ربات فقط وقتی اتصال زندهٔ یک کاربر را '
-                . 'از node پاسارگارد تأیید کند همان ساعت را حساب می‌کند. زمان آفلاین هزینه ندارد.\n'
+            ? ('🔋 <b>پرداخت به‌اندازهٔ مصرف:</b> فقط وقتی اتصال زندهٔ یک کاربر از node پاسارگارد تأیید شود '
+                . "همان ساعت حساب می‌شود. زمان آفلاین هزینه ندارد.\n"
                 . ($prepaid > 0
-                    ? '💳 اول از <b>پیش‌پرداخت پنل</b> کم می‌شود؛ تا وقتی پیش‌پرداخت باقی است کیف پولت دست نمی‌خورد.'
-                        . ' هر بار کسر، گزارشش در گروه گزارشات ثبت می‌شود.'
+                    ? '💳 اول از <b>پیش‌پرداخت پنل</b> کم می‌شود؛ تا وقتی پیش‌پرداخت باقی است کیف پولت دست نمی‌خورد. '
+                        . 'هر بار کسر، گزارشش در گروه گزارشات ثبت می‌شود.'
                     : '💳 مصرف مستقیم از کیف پول کسر می‌شود.'))
-            : ('🎁 <b>این پنل رایگان است:</b> هیچ نرخ ساعتی روی آن تعریف نشده و بابت مصرف هم چیزی از کیف پولت کم نمی‌شود.'));
+            : ('🎁 <b>این پنل رایگان است:</b> نه اجارهٔ پنل دارد و نه نرخ کاربر؛ بابت مصرف چیزی از کیف پولت کم نمی‌شود.'));
 }
 
 function product_detail_text(array $product): string
@@ -6244,11 +6261,13 @@ function screen_unlimited_initial_users(int|string $chat, ?int $messageId, int $
     $minBal = max(0, (int) ($product['min_balance'] ?? 0));
     ui_show($chat, $messageId,
         '👥 <b>چند کاربر می‌خواهی؟</b>' . "\n\n"
-        . 'فقط عدد را بفرست — هر تعدادی که بخواهی، <b>بدون سقف</b>.\n'
+        . "فقط عدد را بفرست — هر تعدادی که بخواهی، <b>بدون سقف</b>.\n"
         . ($hourly
             ? (($perUser > 0
                     ? '⏱ قیمت ساعتی پنل: <b>' . money($perUser) . "</b> برای هر کاربرِ آنلاین\n"
                     : '⏱ قیمت ساعتی پنل: <b>رایگان</b> ✅' . "\n")
+                . (max(0, (int) ($product['hourly_price'] ?? 0)) > 0
+                    ? '🏷 اجارهٔ ساعتی پنل: <b>' . money((int) $product['hourly_price']) . "</b> در ساعت\n" : '')
                 . ($prepaid > 0
                     ? '💳 پیش‌پرداخت پنل: <b>' . money($prepaid) . "</b> — اول از همین مبلغ کم می‌شود\n"
                     : '')
@@ -6310,15 +6329,20 @@ function start_panel_order(int $uid, int|string $chat, ?int $messageId, int $pro
             'user_count' => $unlimitedUsers,
             'per_user_price' => unlimited_user_price($product),
             'min_users' => unlimited_min_users($product),
+            /* v3.23.2 — اجارهٔ ساعتیِ خودِ پنل، snapshot همین لحظه */
+            'panel_hourly_price' => max(0, (int) ($product['hourly_price'] ?? 0)),
         ];
         $order = create_order($uid, 'panel', $price, $productId, $payload);
         $breakdown = '♾️ ' . e((string) $product['name']) . "\n"
-            . '👥 تعداد کاربر: <b>' . fa_digits($unlimitedUsers) . "</b>\n";
+            . ($hourly ? '' : '👥 تعداد کاربر: <b>' . fa_digits($unlimitedUsers) . "</b>\n");
         if ($hourly) {
             $breakdown .= '💵 فعال‌سازی ظرفیت: <b>رایگان</b>' . "\n"
+                . (max(0, (int) ($product['hourly_price'] ?? 0)) > 0
+                    ? '🏷 اجارهٔ ساعتی پنل: ' . money((int) $product['hourly_price']) . ' در ساعت' . "\n"
+                    : '🏷 اجارهٔ ساعتی پنل: <b>رایگان</b> ✅' . "\n")
                 . (unlimited_user_price($product) > 0
-                    ? '⏱ قیمت ساعتی پنل: ' . money(unlimited_user_price($product)) . ' برای هر کاربرِ آنلاین' . "\n"
-                    : '⏱ قیمت ساعتی پنل: <b>رایگان</b> ✅' . "\n")
+                    ? '👤 نرخ هر کاربرِ آنلاین: ' . money(unlimited_user_price($product)) . ' در ساعت' . "\n"
+                    : '👤 نرخ هر کاربرِ آنلاین: <b>رایگان</b> ✅' . "\n")
                 . (product_prepaid_amount($product) > 0
                     ? '💳 پیش‌پرداخت: ' . money(product_prepaid_amount($product)) . "\n" : '')
                 . '<i>فقط ساعت‌های اتصال زنده حساب می‌شود؛ اول از پیش‌پرداخت، بعد از کیف پول.</i>' . "\n";
@@ -7361,9 +7385,12 @@ function screen_panel_detail(int|string $chat, ?int $messageId, int $panelId): v
         if ($hourlyUnlimited) {
             $lastSettlement = DB::one('SELECT * FROM unlimited_online_settlements WHERE panel_id=? '
                 . "AND status='settled' ORDER BY hour_at DESC LIMIT 1", [(int) $panel['id']]);
-            $text .= unlimited_online_hourly_rate($panel) > 0
-                ? ('⏱ قیمت ساعتی پنل: ' . money(unlimited_online_hourly_rate($panel)) . " برای هر کاربرِ آنلاین\n")
-                : ('⏱ قیمت ساعتی پنل: <b>رایگان</b> ✅' . "\n")
+            $text .= ((int) ($panel['hourly_price'] ?? 0) > 0
+                    ? ('🏷 اجارهٔ ساعتی پنل: ' . money((int) $panel['hourly_price']) . " در ساعت\n")
+                    : ('🏷 اجارهٔ ساعتی پنل: <b>رایگان</b> ✅' . "\n"))
+                . (unlimited_online_hourly_rate($panel) > 0
+                    ? ('👤 نرخ هر کاربرِ آنلاین: ' . money(unlimited_online_hourly_rate($panel)) . " در ساعت\n")
+                    : ('👤 نرخ هر کاربرِ آنلاین: <b>رایگان</b> ✅' . "\n"))
                 . '⏱ ثبت اتصال: دقیقه‌به‌دقیقه · تسویه: هر ساعت یک گزارش تجمیعی' . "\n"
                 . '🔻 حداقل شارژ ظرفیت: ' . fa_digits(panel_unlimited_min_users($panel)) . " کاربر\n";
             if ($lastSettlement !== null) {
@@ -7956,7 +7983,18 @@ function console_home_text(?int $uid = null): string
         . 'یک بخش را انتخاب کنید:';
 }
 
+/**
+ * v3.23.2 — ناوبری پنل مدیریت در کیبورد پایین (نه داخل متن).
+ * هر منویی که باشد، این دو دکمه همیشه پایین کیبورد هستند.
+ */
 function console_kb(?int $uid = null): array
+{
+    $rows = console_menu_rows($uid);
+    $rows[] = [btn('⬅️ بازگشت', 'nav:back:ad'), btn('🏠 منوی مدیریت', 'ad:root')];
+    return kb_clean($rows);
+}
+
+function console_menu_rows(?int $uid = null): array
 {
     $uid = console_actor_id($uid);
     if (report_required()) {
@@ -8321,8 +8359,10 @@ function screen_category(int|string $chat, ?int $messageId, int $catId): void
             . e($product['name']) . "</b>\n";
         if (product_is_unlimited($product)) {
             if (product_is_hourly_unlimited($product)) {
-                $text .= '   ♾️ اتصال‌محور · ⏱ قیمت ساعتی پنل: '
-                    . (unlimited_user_price($product) > 0 ? money(unlimited_user_price($product)) : 'رایگان')
+                $text .= '   ♾️ اتصال‌محور · 🏷 اجارهٔ پنل: '
+                    . ((int) $product['hourly_price'] > 0 ? money((int) $product['hourly_price']) . '/ساعت' : 'رایگان')
+                    . ' · 👤 هر کاربر: '
+                    . (unlimited_user_price($product) > 0 ? money(unlimited_user_price($product)) . '/ساعت' : 'رایگان')
                     . (product_prepaid_amount($product) > 0
                         ? ' · 💳 پیش‌پرداخت ' . money(product_prepaid_amount($product)) : '')
                     . "\n\n";
@@ -8375,8 +8415,10 @@ function screen_product_admin(int|string $chat, ?int $messageId, int $productId)
             . '♾️ <b>نوع فروش: پنل نامحدود بر پایهٔ تعداد کاربر'
                 . ($hourlyUnlimited ? ' با صورتحساب ساعتی' : ' (روش قدیمی)') . '</b>' . "\n"
             . ($hourlyUnlimited
-                ? ('💵 نرخ هر کاربرِ آنلاین / ساعت: <b>' . money(unlimited_user_price($product)) . "</b>\n"
-                    . '<i>ربات فقط اتصال زندهٔ node را دقیقه‌ای ثبت می‌کند؛ ظرفیت و کاربر آفلاین رایگان است و تسویه هر ساعت انجام می‌شود.</i>' . "\n")
+                ? ('🏷 قیمت ساعتی خودِ پنل: <b>'
+                        . ((int) $product['hourly_price'] > 0 ? money((int) $product['hourly_price']) : 'رایگان') . "</b>\n"
+                    . '👤 قیمت ساعتی هر کاربرِ آنلاین: <b>' . money(unlimited_user_price($product)) . "</b>\n"
+                    . '<i>اجارهٔ پنل هر ساعت و نرخ کاربر فقط در ساعت‌های آنلاین حساب می‌شود؛ تسویه هر ساعت انجام می‌شود.</i>' . "\n")
                 : ('💵 قیمت هر کاربر: <b>' . money(unlimited_user_price($product)) . "</b>\n"
                     . '<i>این محصول/فروش‌های قبلی با مدل پیش‌پرداخت حفظ شده‌اند.</i>' . "\n"))
             . '💰 پیش‌پرداخت اولیهٔ پنل: <b>'
@@ -8392,7 +8434,8 @@ function screen_product_admin(int|string $chat, ?int $messageId, int $productId)
             . role_title((int) $product['panel_id'], (int) $product['role_id']) . "\n\n"
             . UNLIMITED_ROLE_GUIDE;
         $rows = [
-            [btn($hourlyUnlimited ? '💵 نرخ هر کاربرِ آنلاین / ساعت' : '💵 قیمت هر کاربر', "ad:pf:$productId:peruser"),
+            ...($hourlyUnlimited ? [[btn('🏷 قیمت ساعتی خودِ پنل', "ad:pf:$productId:hourly", null, 'primary')]] : []),
+            [btn($hourlyUnlimited ? '👤 نرخ هر کاربرِ آنلاین / ساعت' : '💵 قیمت هر کاربر', "ad:pf:$productId:peruser"),
              btn('💰 پیش‌پرداخت اولیه', "ad:pf:$productId:prepaid")],
             ...($hourlyUnlimited ? [[btn('💰 حداقل موجودی', "ad:pf:$productId:minbal"),
                 btn('📱 دستگاه', "ad:pf:$productId:devices")]] : [[btn('📱 دستگاه', "ad:pf:$productId:devices")]]),
@@ -8451,7 +8494,7 @@ const PRODUCT_FIELDS = [
     'name'      => ['نام محصول', 'text', 'name'],
     'emoji'     => ['ایموجی', 'text', 'emoji'],
     'tagline'   => ['توضیح تکمیلی/نوع تانل (خالی = حذف)', 'text', 'note'],
-    'hourly'    => ['قیمت ساعتی هر کاربرِ آنلاین (تومان/ساعت) — 0 = قیمت ساعتی ندارد (رایگان)', 'int', 'hourly_price'],
+    'hourly'    => ['قیمت ساعتی خودِ پنل (اجاره، تومان/ساعت) — 0 = بدون اجاره', 'int', 'hourly_price'],
     'pergb'     => ['قیمت هر گیگ مصرف (تومان)', 'int', 'per_gb_price'],
     'peruser'   => ['نرخ هر کاربرِ آنلاین پنل نامحدود (تومان در ساعت)', 'int', 'per_user_price'],
     /* «حداقل تعداد کاربر» حذف شد: از این نسخه کاربر پایین‌ترین تعداد را خودش انتخاب می‌کند. */
@@ -14996,7 +15039,9 @@ function deliver_panel_order(array $order): array
     /* Orders created by v3.18.7 have no capacity/first-hour invoice. Keep an
        already-issued old invoice deliverable, but never start its old flat clock. */
     $unlimitedOnline = $unlimitedHourly && !empty($payloadOrder['unlimited_online_billing']);
-    $unlimitedFixedHourly = ($unlimitedHourly && !$unlimitedOnline)
+    /* اجارهٔ ساعتیِ خودِ پنل — در مدل «اتصال زنده» هم snapshot می‌شود و
+       موتور ساعتی آن را در هر ساعت از پیش‌پرداخت/کیف پول کم می‌کند (v3.23.2). */
+    $unlimitedFixedHourly = $unlimitedHourly
         ? max(0, (int) ($payloadOrder['panel_hourly_price'] ?? 0)) : 0;
     $unlimitedUsersTotal = 0;
     if ($isUnlimited && $unlimitedUnit > 0 && $unlimitedUsers <= intdiv(PHP_INT_MAX, $unlimitedUnit)) {
@@ -15195,8 +15240,11 @@ function deliver_panel_order(array $order): array
     }
     if ($isUnlimited) {
         $hourlyNote = $unlimitedHourly
-            ? ('💵 نرخ هر کاربرِ آنلاین: <b>' . money($unlimitedUnit) . '</b> در ساعت. '
-                . "فقط دقیقه‌های اتصال زنده از node پاسارگارد ثبت و هر ساعت یک‌جا حساب می‌شود.\n"
+            ? ('🏷 اجارهٔ ساعتی پنل: <b>'
+                . ($unlimitedFixedHourly > 0 ? money($unlimitedFixedHourly) : 'رایگان') . "</b> · "
+                . '👤 نرخ هر کاربرِ آنلاین: <b>'
+                . ($unlimitedUnit > 0 ? money($unlimitedUnit) : 'رایگان') . "</b>\n"
+                . "فقط ساعت‌های اتصال زنده از node پاسارگارد ثبت و هر ساعت یک‌جا حساب می‌شود.\n"
                 . ($prepaidAmount > 0
                     ? ('💳 <b>پیش‌پرداخت پنل: ' . money($prepaidAmount) . "</b> — مصرف اول از همین مبلغ کم می‌شود؛ "
                         . "تا وقتی پیش‌پرداخت باقی است کیف پولت دست نمی‌خورد و بعد از آن، مابه‌التفاوت از کیف پول کسر می‌شود.\n")
@@ -16224,14 +16272,14 @@ function wiz_finish(int $uid, array $data): void
                 return;
             }
             $perUser = (int) ($values['per_user_price'] ?? 0);
-            /* No fixed hourly/capacity rent exists in v3.18.7 online-time sales. */
-            $fixedHourly = 0;
+            /* v3.23.2 — اجارهٔ ساعتی خودِ پنل، جدا از نرخ هر کاربرِ آنلاین. */
+            $fixedHourly = max(0, (int) ($values['hourly_price'] ?? 0));
             $deviceLimit = max(0, (int) ($values['device_limit'] ?? 0));
             /* «حداقل تعداد کاربر» حذف شد — پایین‌ترین تعداد را خود خریدار انتخاب می‌کند. */
             $minUsers = 1;
             $minBalance = (int) ($values['min_balance'] ?? 0);
             $prepaid = max(0, (int) ($values['prepaid_amount'] ?? 0));
-            if ($perUser < 0 || $minBalance < 0 || $prepaid < 0) {
+            if ($perUser < 0 || $fixedHourly < 0 || $minBalance < 0 || $prepaid < 0) {
                 Tg::send($uid, '❌ قیمت ساعتی نمی‌تواند منفی باشد (۰ یعنی پنل رایگان)؛ حداقل موجودی و پیش‌پرداخت هم نمی‌توانند منفی باشند.',
                     [[btn('➕ محصول نامحدود', 'ad:cat:' . $catId . ':new:unlimited', null, 'success')]]);
                 return;
@@ -16263,9 +16311,12 @@ function wiz_finish(int $uid, array $data): void
                 . ($values['emoji'] ?: '♾️') . ' <b>' . e((string) $values['name']) . "</b>\n"
                 . '🔌 پنل: ' . e((string) $panelRow['name']) . "\n"
                 . '🎭 نقش: ' . e($roleName !== '' ? $roleName : (string) $roleId) . "\n"
+                . ($fixedHourly > 0
+                    ? '🏷 قیمت ساعتی خودِ پنل: <b>' . money($fixedHourly) . "</b> در ساعت\n"
+                    : "🏷 قیمت ساعتی خودِ پنل: <b>ندارد</b>\n")
                 . ($perUser > 0
-                    ? '⏱ قیمت ساعتی پنل: <b>' . money($perUser) . " برای هر کاربرِ آنلاین</b>\n"
-                    : "⏱ قیمت ساعتی پنل: <b>رایگان</b> ✅\n")
+                    ? '👤 قیمت ساعتی هر کاربرِ آنلاین: <b>' . money($perUser) . "</b> در ساعت\n"
+                    : "👤 قیمت هر کاربرِ آنلاین: <b>رایگان</b> ✅\n")
                 . ($prepaid > 0
                     ? '💳 پیش‌پرداخت پنل: <b>' . money($prepaid) . "</b>\n" : '')
                 . ($tagline !== '' ? '🧩 توضیح: ' . e($tagline) . "\n" : '')
@@ -16909,7 +16960,12 @@ function handle_callback_inner(array $cb): void
         /* مقصد بازگشت را همین‌جا حساب می‌کنیم: از صفحه‌های «کار» رد می‌شود و
            بین بخش‌ها (تست/خرید/پنل‌ها) نمی‌پرد — جزئیات در nav_back_target() */
         /* آیا پیش از این «بازگشت» چیزی در تاریخچهٔ پنل مدیریت بود؟ */
-        $hadAdPages = $scope === 'ad' && nav_state($uid)['ad'] !== [];
+        /* v3.23.2 — فقط وقتی «صفحهٔ داخلی» بودیم یک قدم به خانهٔ پنل مدیریت
+           برمی‌گردیم؛ اگر الان روی خودِ خانهٔ پنل مدیریت هستیم، «بازگشت» باید
+           مستقیم به منوی کاربری برود (قبلاً یک لمس بی‌اثر وسط راه بود). */
+        $currentAdPage = $scope === 'ad' ? nav_current($uid, 'ad') : '';
+        $hadAdPages = $scope === 'ad' && $currentAdPage !== '' && $currentAdPage !== 'ad:home'
+            && $currentAdPage !== 'ad:root';
         $prev = nav_back_target($uid, $scope);
         if ($prev === '') {
             if ($scope === 'ad' && $hadAdPages) {
@@ -18592,15 +18648,19 @@ function handle_callback_inner(array $cb): void
                         step_def('role_id', 'نقش این محصول روی همین پنل را انتخاب کنید '
                             . "(فقط نقش‌های همان پنل):\n<i>اگر نقشی نمی‌بینی، «🔄 خواندن نقش‌های این پنل» را بزنید.</i>",
                             'pick', 0, '🎭 انتخاب نقش', 'roles'),
-                        step_def('per_user_price', '⏱ <b>قیمت ساعتی پنل</b> (تومان برای هر کاربرِ آنلاین در هر ساعت)\n'
-                            . 'فقط ساعت‌هایی که کاربر واقعاً آنلاین باشد حساب می‌شود.\n'
-                            . '<i>۰ = پنل رایگان؛ در مشخصات خرید «قیمت پنل: رایگان» نوشته می‌شود.</i>',
-                            'int', 0, '⏱ قیمت ساعتی پنل'),
+                        step_def('hourly_price', "🏷 <b>قیمت ساعتی خودِ پنل</b> (اجارهٔ پنل، تومان در ساعت)\n"
+                            . "این مبلغ بابت خودِ پنل است، جدا از قیمت هر کاربرِ آنلاین.\n"
+                            . '<i>۰ = پنل اجارهٔ ساعتی ندارد.</i>',
+                            'int', 0, '🏷 قیمت ساعتی پنل'),
+                        step_def('per_user_price', "👤 <b>قیمت ساعتی هر کاربرِ آنلاین</b> (تومان در ساعت)\n"
+                            . "فقط ساعت‌هایی که کاربر واقعاً آنلاین باشد حساب می‌شود.\n"
+                            . '<i>۰ = بابت کاربر چیزی گرفته نمی‌شود.</i>',
+                            'int', 0, '👤 نرخ هر کاربر آنلاین'),
                         step_def('device_limit', 'تعداد دستگاه برای هر کاربر را بفرستید — محدودیت نهایی را Role پاسارگارد اعمال می‌کند.',
                             'int', 0, '📱 دستگاه هر کاربر'),
-                        step_def('prepaid_amount', '💳 <b>پیش‌پرداخت اولیهٔ این پنل</b> چقدر باشد؟ (تومان)\n'
+                        step_def('prepaid_amount', "💳 <b>پیش‌پرداخت اولیهٔ این پنل</b> چقدر باشد؟ (تومان)\n"
                             . 'خریدار همین مبلغ را اول می‌پردازد و مصرفِ پنل <b>اول از این پیش‌پرداخت</b> کم می‌شود؛ '
-                            . 'وقتی تمام شد، بقیه از کیف پولش کسر می‌شود.\n'
+                            . "وقتی تمام شد، بقیه از کیف پولش کسر می‌شود.\n"
                             . '<i>۰ = بدون پیش‌پرداخت.</i>',
                             'int', 0, '💳 پیش‌پرداخت اولیه'),
                         step_def('min_balance', 'حداقل موجودی کیف پول برای خرید این پنل نامحدود را بفرستید (تومان) — ۰ یعنی بدون حداقل.',
@@ -18616,7 +18676,7 @@ function handle_callback_inner(array $cb): void
                     step_def('role_id', 'نقش این محصول روی همین پنل را انتخاب کنید '
                         . "(فقط نقش‌های همان پنل):\n<i>اگر نقشی نمی‌بینی، «🔄 خواندن نقش‌های این پنل» را بزنید.</i>",
                         'pick', 0, '🎭 انتخاب نقش', 'roles'),
-                    step_def('hourly_price', '⏱ <b>قیمت ساعتی هر کاربرِ آنلاین</b> (تومان در ساعت)\n'
+                    step_def('hourly_price', "⏱ <b>قیمت ساعتی هر کاربرِ آنلاین</b> (تومان در ساعت)\n"
                         . '<i>۰ = این پنل قیمت ساعتی ندارد و در مشخصات خرید «قیمت پنل: رایگان» نوشته می‌شود.</i>',
                         'int', 0, '⏱ قیمت ساعتی'),
                     step_def('per_gb_price', 'قیمت هر گیگ مصرف (تومان)', 'int', 5000),
@@ -23448,10 +23508,37 @@ function hourly_panels(): array
         . "AND status IN ('active','suspended') ORDER BY id");
 }
 
+/**
+ * v3.23.2 — «قیمت ساعتی خودِ پنل» جدا از «قیمت هر کاربرِ آنلاین».
+ * این مبلغ اجارهٔ ساعتیِ خود پنل است و در `panels.hourly_price` ذخیره می‌شود
+ * (snapshot همان لحظهٔ فروش). ۰ یعنی این پنل اجارهٔ ساعتی ندارد.
+ */
+function hourly_rent(array $panel): int
+{
+    if (!panel_is_hourly_unlimited($panel)) {
+        return 0;
+    }
+    return max(0, (int) ($panel['hourly_price'] ?? 0));
+}
+
+/** آیا اجارهٔ پنل در این ساعت گرفته شود؟ always = هر ساعتِ فعال، online = فقط ساعت‌هایی که کسی آنلاین بوده. */
+function hourly_rent_applies(int $activeUsers = 1): bool
+{
+    $mode = strtolower(trim((string) set_get('unlimited_rent_mode', 'always')));
+    if ($mode === 'off') {
+        return false;
+    }
+    if ($mode === 'online') {
+        return $activeUsers > 0;
+    }
+    return true;                 // always (پیش‌فرض): اجارهٔ هر ساعتِ فعالِ پنل
+}
+
 /** پنل فقط وقتی کسر می‌شود که فعال باشد؛ پنل تعلیق‌شده فقط اسنپ‌شات می‌گیرد. */
 function hourly_panel_billable(array $panel): bool
 {
-    return (string) ($panel['status'] ?? '') === 'active' && hourly_rate($panel) > 0;
+    return (string) ($panel['status'] ?? '') === 'active'
+        && (hourly_rate($panel) > 0 || hourly_rent($panel) > 0);
 }
 
 /* ------------------------------------------------------------------ *
@@ -23630,7 +23717,8 @@ function hourly_close_window(array $panel, int $window, ?int $at = null,
     $panelId = (int) ($panel['id'] ?? 0);
     $out = ['state' => 'skip', 'panel_id' => $panelId, 'window_at' => $window, 'users' => 0,
         'online' => 0, 'charged_users' => 0, 'amount' => 0, 'hourly_price' => hourly_rate($panel),
-        'settlement_id' => 0, 'prepaid_amount' => 0, 'wallet_amount' => 0, 'error' => ''];
+        'settlement_id' => 0, 'prepaid_amount' => 0, 'wallet_amount' => 0,
+        'rent_amount' => 0, 'error' => ''];
 
     $existing = DB::one('SELECT * FROM unlimited_hour_settlements WHERE panel_id=? AND window_at=?',
         [$panelId, $window]);
@@ -23729,12 +23817,15 @@ function hourly_close_window(array $panel, int $window, ?int $at = null,
     /* ۲) کسر فقط اگر پنل فعال باشد و کاربرِ فعالی وجود داشته باشد.
           ردیف همیشه «pending» ثبت می‌شود و فقط با کسر موفق «settled» می‌شود؛
           پس دو اجرای هم‌زمان هرگز دو بار پول کم نمی‌کنند. */
-    $amount = $billable * $rate;
+    /* اجارهٔ خودِ پنل (اگر تنظیم شده باشد) + نرخ هر کاربرِ آنلاین */
+    $rent = hourly_rent_applies($billable) ? hourly_rent($panel) : 0;
+    $out['rent_amount'] = $rent;
+    $amount = ($billable * $rate) + $rent;
     $status = ($amount > 0 && hourly_panel_billable($panel)) ? 'pending' : 'skipped';
 
     $settlementId = DB::exec('INSERT INTO unlimited_hour_settlements(panel_id, window_at, active_users, '
-        . 'hourly_price, amount, status, created_at, settled_at) VALUES(?,?,?,?,?,?,?,?)',
-        [$panelId, $window, $billable, $rate, $amount, $status, $at, 0]);
+        . 'hourly_price, rent_amount, amount, status, created_at, settled_at) VALUES(?,?,?,?,?,?,?,?,?)',
+        [$panelId, $window, $billable, $rate, $rent, $amount, $status, $at, 0]);
     $out['settlement_id'] = $settlementId;
     $out['amount'] = $amount;
     $out['state'] = $status;
@@ -23928,6 +24019,7 @@ function hourly_card_array(array $panel, int $window): array
             ['مبلغ کسرشده', money($amount)],
             ['موجودی پنل', money(balance_of((int) $panel['tg_id']))],
             ['نرخ هر کاربر / ساعت', money($price)],
+            ['اجارهٔ پنل / ساعت', money((int) ($settlement['rent_amount'] ?? hourly_rent($panel)))],
         ],
         'head'     => ['کاربر', 'وضعیت', 'دستگاه', 'مصرف', 'کسر'],
         'weights'  => [0.36, 0.16, 0.12, 0.18, 0.18],
@@ -24060,6 +24152,7 @@ function hourly_engine_tick(bool $verbose = false, ?int $at = null): array
                 $out['closed']++;
                 $out['settlements']++;
                 $out['charged'] += (int) $result['amount'];
+                $out['rent'] = ($out['rent'] ?? 0) + (int) ($result['rent_amount'] ?? 0);
             }
             $card = hourly_card_send($panel, $window, $at);
             if (!empty($card['sent'])) {
@@ -24084,6 +24177,7 @@ function hourly_engine_tick(bool $verbose = false, ?int $at = null): array
             . '🕒 پنجرهٔ قبل تا ' . jdate($current) . "\n"
             . '📦 پنل‌های بسته‌شده: ' . fa_digits($out['closed']) . "\n"
             . '💵 جمع کسر: <b>' . money($out['charged']) . '</b>' . "\n"
+            . '🏷 شامل اجارهٔ پنل: ' . money((int) ($out['rent'] ?? 0)) . "\n"
             . '🩺 کارت‌های ارسالی: ' . fa_digits($out['cards']), 'panel_health');
     }
     return $out;

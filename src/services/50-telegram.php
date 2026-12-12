@@ -974,6 +974,11 @@ function nav_back_target(int $uid, string $scope = 'user'): string
     while ($prev !== '' && nav_is_action($prev) && $guard++ < 12) {
         $prev = nav_back($uid, $scope);
     }
+    /* v3.23.2 — «بازگشت»ِ بی‌اثر حذف شد: اگر مقصد همان صفحه‌ای است که الان
+       روی نمایشگر است، یک قدم دیگر عقب برو (قبلاً یک لمس هدر می‌رفت). */
+    while ($prev !== '' && $prev === $current && $guard++ < 24) {
+        $prev = nav_back($uid, $scope);
+    }
     if ($scope !== 'ad' && $prev !== '' && nav_section($prev) !== nav_section($current)) {
         $sectionHome = nav_section_home($current);
         $prev = ($sectionHome === '' || $sectionHome === $current) ? 'home' : $sectionHome;
@@ -1152,8 +1157,9 @@ function kb_ensure_back(?array $rows): ?array
                 $kept[] = $cleanRow;
             }
         }
-        $kept[] = [btn('🏠 منوی مدیریت', 'ad:root', null, UI_BLUE),
-                   btn('⬅️ بازگشت به عقب', 'nav:back:ad', null, UI_BLUE)];
+        /* v3.23.2 — «بازگشت» و «منوی مدیریت» از داخل متن برداشته شدند و به
+           کیبورد پایین رفتند (خواستهٔ مالک: دکمه‌های ناوبری توی متن نباشند).
+           صفحه‌های داخل پنل مدیریت فقط دکمه‌های کارِ خودشان را دارند. */
         return $kept;
     }
 

@@ -126,7 +126,9 @@ function deliver_panel_order(array $order): array
     /* Orders created by v3.18.7 have no capacity/first-hour invoice. Keep an
        already-issued old invoice deliverable, but never start its old flat clock. */
     $unlimitedOnline = $unlimitedHourly && !empty($payloadOrder['unlimited_online_billing']);
-    $unlimitedFixedHourly = ($unlimitedHourly && !$unlimitedOnline)
+    /* اجارهٔ ساعتیِ خودِ پنل — در مدل «اتصال زنده» هم snapshot می‌شود و
+       موتور ساعتی آن را در هر ساعت از پیش‌پرداخت/کیف پول کم می‌کند (v3.23.2). */
+    $unlimitedFixedHourly = $unlimitedHourly
         ? max(0, (int) ($payloadOrder['panel_hourly_price'] ?? 0)) : 0;
     $unlimitedUsersTotal = 0;
     if ($isUnlimited && $unlimitedUnit > 0 && $unlimitedUsers <= intdiv(PHP_INT_MAX, $unlimitedUnit)) {
@@ -325,8 +327,11 @@ function deliver_panel_order(array $order): array
     }
     if ($isUnlimited) {
         $hourlyNote = $unlimitedHourly
-            ? ('💵 نرخ هر کاربرِ آنلاین: <b>' . money($unlimitedUnit) . '</b> در ساعت. '
-                . "فقط دقیقه‌های اتصال زنده از node پاسارگارد ثبت و هر ساعت یک‌جا حساب می‌شود.\n"
+            ? ('🏷 اجارهٔ ساعتی پنل: <b>'
+                . ($unlimitedFixedHourly > 0 ? money($unlimitedFixedHourly) : 'رایگان') . "</b> · "
+                . '👤 نرخ هر کاربرِ آنلاین: <b>'
+                . ($unlimitedUnit > 0 ? money($unlimitedUnit) : 'رایگان') . "</b>\n"
+                . "فقط ساعت‌های اتصال زنده از node پاسارگارد ثبت و هر ساعت یک‌جا حساب می‌شود.\n"
                 . ($prepaidAmount > 0
                     ? ('💳 <b>پیش‌پرداخت پنل: ' . money($prepaidAmount) . "</b> — مصرف اول از همین مبلغ کم می‌شود؛ "
                         . "تا وقتی پیش‌پرداخت باقی است کیف پولت دست نمی‌خورد و بعد از آن، مابه‌التفاوت از کیف پول کسر می‌شود.\n")

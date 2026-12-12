@@ -53,10 +53,37 @@ function hourly_panels(): array
         . "AND status IN ('active','suspended') ORDER BY id");
 }
 
+/**
+ * v3.23.2 — «قیمت ساعتی خودِ پنل» جدا از «قیمت هر کاربرِ آنلاین».
+ * این مبلغ اجارهٔ ساعتیِ خود پنل است و در `panels.hourly_price` ذخیره می‌شود
+ * (snapshot همان لحظهٔ فروش). ۰ یعنی این پنل اجارهٔ ساعتی ندارد.
+ */
+function hourly_rent(array $panel): int
+{
+    if (!panel_is_hourly_unlimited($panel)) {
+        return 0;
+    }
+    return max(0, (int) ($panel['hourly_price'] ?? 0));
+}
+
+/** آیا اجارهٔ پنل در این ساعت گرفته شود؟ always = هر ساعتِ فعال، online = فقط ساعت‌هایی که کسی آنلاین بوده. */
+function hourly_rent_applies(int $activeUsers = 1): bool
+{
+    $mode = strtolower(trim((string) set_get('unlimited_rent_mode', 'always')));
+    if ($mode === 'off') {
+        return false;
+    }
+    if ($mode === 'online') {
+        return $activeUsers > 0;
+    }
+    return true;                 // always (پیش‌فرض): اجارهٔ هر ساعتِ فعالِ پنل
+}
+
 /** پنل فقط وقتی کسر می‌شود که فعال باشد؛ پنل تعلیق‌شده فقط اسنپ‌شات می‌گیرد. */
 function hourly_panel_billable(array $panel): bool
 {
-    return (string) ($panel['status'] ?? '') === 'active' && hourly_rate($panel) > 0;
+    return (string) ($panel['status'] ?? '') === 'active'
+        && (hourly_rate($panel) > 0 || hourly_rent($panel) > 0);
 }
 
 /* ------------------------------------------------------------------ *
@@ -235,7 +262,8 @@ function hourly_close_window(array $panel, int $window, ?int $at = null,
     $panelId = (int) ($panel['id'] ?? 0);
     $out = ['state' => 'skip', 'panel_id' => $panelId, 'window_at' => $window, 'users' => 0,
         'online' => 0, 'charged_users' => 0, 'amount' => 0, 'hourly_price' => hourly_rate($panel),
-        'settlement_id' => 0, 'prepaid_amount' => 0, 'wallet_amount' => 0, 'error' => ''];
+        'settlement_id' => 0, 'prepaid_amount' => 0, 'wallet_amount' => 0,
+        'rent_amount' => 0, 'error' => ''];
 
     $existing = DB::one('SELECT * FROM unlimited_hour_settlements WHERE panel_id=? AND window_at=?',
         [$panelId, $window]);
@@ -334,12 +362,15 @@ function hourly_close_window(array $panel, int $window, ?int $at = null,
     /* ۲) کسر فقط اگر پنل فعال باشد و کاربرِ فعالی وجود داشته باشد.
           ردیف همیشه «pending» ثبت می‌شود و فقط با کسر موفق «settled» می‌شود؛
           پس دو اجرای هم‌زمان هرگز دو بار پول کم نمی‌کنند. */
-    $amount = $billable * $rate;
+    /* اجارهٔ خودِ پنل (اگر تنظیم شده باشد) + نرخ هر کاربرِ آنلاین */
+    $rent = hourly_rent_applies($billable) ? hourly_rent($panel) : 0;
+    $out['rent_amount'] = $rent;
+    $amount = ($billable * $rate) + $rent;
     $status = ($amount > 0 && hourly_panel_billable($panel)) ? 'pending' : 'skipped';
 
     $settlementId = DB::exec('INSERT INTO unlimited_hour_settlements(panel_id, window_at, active_users, '
-        . 'hourly_price, amount, status, created_at, settled_at) VALUES(?,?,?,?,?,?,?,?)',
-        [$panelId, $window, $billable, $rate, $amount, $status, $at, 0]);
+        . 'hourly_price, rent_amount, amount, status, created_at, settled_at) VALUES(?,?,?,?,?,?,?,?,?)',
+        [$panelId, $window, $billable, $rate, $rent, $amount, $status, $at, 0]);
     $out['settlement_id'] = $settlementId;
     $out['amount'] = $amount;
     $out['state'] = $status;
@@ -533,6 +564,7 @@ function hourly_card_array(array $panel, int $window): array
             ['مبلغ کسرشده', money($amount)],
             ['موجودی پنل', money(balance_of((int) $panel['tg_id']))],
             ['نرخ هر کاربر / ساعت', money($price)],
+            ['اجارهٔ پنل / ساعت', money((int) ($settlement['rent_amount'] ?? hourly_rent($panel)))],
         ],
         'head'     => ['کاربر', 'وضعیت', 'دستگاه', 'مصرف', 'کسر'],
         'weights'  => [0.36, 0.16, 0.12, 0.18, 0.18],
@@ -665,6 +697,7 @@ function hourly_engine_tick(bool $verbose = false, ?int $at = null): array
                 $out['closed']++;
                 $out['settlements']++;
                 $out['charged'] += (int) $result['amount'];
+                $out['rent'] = ($out['rent'] ?? 0) + (int) ($result['rent_amount'] ?? 0);
             }
             $card = hourly_card_send($panel, $window, $at);
             if (!empty($card['sent'])) {
@@ -689,6 +722,7 @@ function hourly_engine_tick(bool $verbose = false, ?int $at = null): array
             . '🕒 پنجرهٔ قبل تا ' . jdate($current) . "\n"
             . '📦 پنل‌های بسته‌شده: ' . fa_digits($out['closed']) . "\n"
             . '💵 جمع کسر: <b>' . money($out['charged']) . '</b>' . "\n"
+            . '🏷 شامل اجارهٔ پنل: ' . money((int) ($out['rent'] ?? 0)) . "\n"
             . '🩺 کارت‌های ارسالی: ' . fa_digits($out['cards']), 'panel_health');
     }
     return $out;
