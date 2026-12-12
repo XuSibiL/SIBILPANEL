@@ -575,6 +575,41 @@ final class PgPanel
     }
 
     /**
+     * فقط کاربران «آنلاین» یک ادمین فروخته‌شده — برای موتور ساعتیِ v3.19.1.
+     *
+     * GET /api/users?admin=<username>&online=true&limit=1000
+     *
+     * این مسیر از متر حجمی جداست و رفتار هیچ پنلی را تغییر نمی‌دهد. اگر سرور
+     * پارامتر online را نادیده بگیرد، رد‌کردن ردیف‌های کهنه در لایهٔ بالاتر
+     * (hourly_row_is_online) انجام می‌شود تا کاربر آفلاین پول‌ده نشود.
+     */
+    public function online_users_of(string $adminUsername, int $limit = 1000): array
+    {
+        $this->login();
+        $adminUsername = trim($adminUsername);
+        if ($adminUsername === '') {
+            throw new PanelError('sold panel username is empty');
+        }
+        $data = $this->request('GET', '/api/users', null, [
+            'admin'  => $adminUsername,
+            'online' => 'true',
+            'limit'  => max(1, min(1000, $limit)),
+            'offset' => 0,
+        ]);
+        $users = $data['users'] ?? null;
+        if (!is_array($users)) {
+            throw new PanelError('unexpected online users response');
+        }
+        $out = [];
+        foreach ($users as $user) {
+            if (is_array($user)) {
+                $out[] = $user;
+            }
+        }
+        return $out;
+    }
+
+    /**
      * همهٔ کانفیگ‌های زیرمجموعهٔ یک ادمین فروخته‌شده را صفحه‌به‌صفحه می‌خواند.
      *
      * صورت‌حساب زمان آنلاین نباید با اولین ۲۰۰/۱۰۰۰ ردیف، کاربرهای انتهایی را

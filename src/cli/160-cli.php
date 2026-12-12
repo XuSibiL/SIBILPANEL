@@ -240,6 +240,7 @@ function cli_poll(int $seconds = 0): void
     $lastMeter = 0;
     $lastUnban = 0;
     $lastUnlimitedOnline = 0;
+    $lastHourly = 0;
     $lastReport = (int) set_get('last_report_at', '0');
     while (time() < $deadline) {
         /* آپدیت از دکمهٔ ربات یا CLI: خروج تمیز، سرویس خودش بالا می‌آید */
@@ -288,6 +289,21 @@ function cli_poll(int $seconds = 0): void
                 }
             } catch (Throwable $ex) {
                 log_line('error', 'unlimited online meter failed: ' . $ex->getMessage());
+            }
+        }
+        /* v3.19.1 — موتور ساعتیِ کاربران فعال:
+           هر ۳ دقیقه «آنلاین دیده شد» ثبت می‌شود و هر ساعت یک‌بار کسر + کارت سلامت.
+           تنها کدِ برگشت: تنظیم unlimited_hour_mode=off */
+        if (time() - $lastHourly >= 60) {
+            $lastHourly = time();
+            try {
+                $hourlyStats = hourly_engine_tick();
+                if (($hourlyStats['closed'] ?? 0) || ($hourlyStats['charged'] ?? 0)
+                    || ($hourlyStats['errors'] ?? 0)) {
+                    log_line('info', 'hourly active-user meter', $hourlyStats);
+                }
+            } catch (Throwable $ex) {
+                log_line('error', 'hourly meter failed: ' . $ex->getMessage());
             }
         }
         /* متر مصرف حجمی/اجارهٔ معمول هر ۵ دقیقه */
@@ -374,6 +390,8 @@ function cli_usage(): void
         . "  --sibilpay-worker   SibilPay worker loop tick (hooks + polling)\n"
         . "  --wallet-worker     wallet lifecycle worker tick\n"
         . "  --meter             run the usage/hourly billing pass once\n"
+        . "  --hourly            run the active-user hourly meter once (scan+close+card)\n"
+        . "  --hourly-mode on|off  switch the hourly engine (off = 3.19.0 behaviour)\n"
         . "  --report [--post]   daily report text (optionally to the report group)\n"
         . "  --topics            create the missing report topics in the group\n"
         . "  --backup            send one backup to the backup group and delete it\n"
@@ -453,6 +471,20 @@ function cli_main(array $argv): int
                 if (!$walletStats['processed'] && !$walletStats['notices']) break;
             } while (microtime(true) - $walletStarted < 12);
             wallet_worker_kick(true); // drain additional panels without blocking the bot
+            return 0;
+        case '--hourly':
+            /* یک دور کامل موتور ساعتی: دیده‌شدن + بستن ساعتِ تمام‌شده + کارت سلامت */
+            $stats = hourly_engine_tick(true);
+            echo json_encode($stats, JSON_UNESCAPED_UNICODE) . "\n";
+            return 0;
+        case '--hourly-mode':
+            $value = strtolower(trim((string) ($argv[2] ?? '')));
+            if (!in_array($value, ['on', 'off'], true)) {
+                echo "usage: php sibil.php --hourly-mode on|off\n";
+                return 1;
+            }
+            set_put('unlimited_hour_mode', $value);
+            echo 'hourly engine: ' . $value . "\n";
             return 0;
         case '--meter':
             /* Manual meter preserves the volume path and also runs one live

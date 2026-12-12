@@ -640,6 +640,14 @@ function unlimited_online_post_report(array $event): bool
 function panels_unlimited_online_tick(bool $verbose = false, ?int $at = null): array
 {
     $at = $at ?? now_ts();
+    /* v3.19.1: متر دقیقه‌ای بازنشسته شد. وقتی موتور ساعتی روشن است، این مسیر
+       هیچ نمونه‌برداری و هیچ کسری انجام نمی‌دهد تا دو بار پول کم نشود.
+       با تنظیم unlimited_hour_mode=off همین مسیر دقیقاً مثل نسخهٔ 3.19.0 کار می‌کند. */
+    if (function_exists('hourly_engine_enabled') && hourly_engine_enabled()) {
+        return ['panels' => 0, 'users' => 0, 'active_minutes' => 0, 'settlements' => 0,
+            'charged' => 0, 'suspended' => 0, 'resumed' => 0, 'errors' => 0,
+            'state' => 'retired:hourly-engine'];
+    }
     $out = ['panels' => 0, 'users' => 0, 'active_minutes' => 0, 'settlements' => 0,
         'charged' => 0, 'suspended' => 0, 'resumed' => 0, 'errors' => 0];
     $rows = DB::all("SELECT * FROM panels WHERE is_unlimited=1 AND unlimited_billing_mode='hourly' "

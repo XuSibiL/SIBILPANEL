@@ -413,6 +413,67 @@ CREATE UNIQUE INDEX IF NOT EXISTS unlimited_online_settlement_hour_uq
 CREATE INDEX IF NOT EXISTS unlimited_online_settlement_status_idx
     ON unlimited_online_settlements(panel_id, status, hour_at);
 
+/* v3.19.1 — موتور ساعتیِ «فقط کاربران فعال» (خواستهٔ مالک).
+   seen: هر کاربر در هر ساعت فقط یک بار «آنلاین دیده شد» ثبت می‌شود.
+   user_hourly: اسنپ‌شات سلامت هر کاربر در آن ساعت (کارت PDF از همین ساخته می‌شود).
+   settlements: یک ردیف برای هر پنل در هر ساعت — تضمین می‌کند یک ساعت دو بار کسر نشود. */
+CREATE TABLE IF NOT EXISTS unlimited_hour_seen (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    panel_id        INTEGER NOT NULL,
+    client_id       INTEGER NOT NULL,
+    client_username TEXT    NOT NULL DEFAULT '',
+    window_at       INTEGER NOT NULL,
+    first_seen_at   INTEGER NOT NULL DEFAULT 0,
+    last_seen_at    INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS unlimited_hour_seen_uq
+    ON unlimited_hour_seen(panel_id, client_id, window_at);
+CREATE INDEX IF NOT EXISTS unlimited_hour_seen_window_idx
+    ON unlimited_hour_seen(panel_id, window_at);
+
+CREATE TABLE IF NOT EXISTS unlimited_user_hourly (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    panel_id          INTEGER NOT NULL,
+    client_id         INTEGER NOT NULL,
+    window_at         INTEGER NOT NULL,
+    username          TEXT    NOT NULL DEFAULT '',
+    status            TEXT    NOT NULL DEFAULT '',
+    expire_at         INTEGER NOT NULL DEFAULT 0,
+    data_limit        INTEGER NOT NULL DEFAULT 0,
+    used_traffic      INTEGER NOT NULL DEFAULT 0,
+    devices           INTEGER NOT NULL DEFAULT 0,
+    last_status_change INTEGER NOT NULL DEFAULT 0,
+    seen              INTEGER NOT NULL DEFAULT 0,
+    charged           INTEGER NOT NULL DEFAULT 0,
+    amount            INTEGER NOT NULL DEFAULT 0,
+    first_seen_at     INTEGER NOT NULL DEFAULT 0,
+    last_seen_at      INTEGER NOT NULL DEFAULT 0,
+    created_at        INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS unlimited_user_hourly_uq
+    ON unlimited_user_hourly(panel_id, client_id, window_at);
+CREATE INDEX IF NOT EXISTS unlimited_user_hourly_window_idx
+    ON unlimited_user_hourly(panel_id, window_at);
+CREATE INDEX IF NOT EXISTS unlimited_user_hourly_charge_idx
+    ON unlimited_user_hourly(panel_id, charged, window_at);
+
+CREATE TABLE IF NOT EXISTS unlimited_hour_settlements (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    panel_id      INTEGER NOT NULL,
+    window_at     INTEGER NOT NULL,
+    active_users  INTEGER NOT NULL DEFAULT 0,
+    hourly_price  INTEGER NOT NULL DEFAULT 0,
+    amount        INTEGER NOT NULL DEFAULT 0,
+    status        TEXT    NOT NULL DEFAULT 'pending',
+    created_at    INTEGER NOT NULL DEFAULT 0,
+    settled_at    INTEGER NOT NULL DEFAULT 0,
+    reported_at   INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS unlimited_hour_settlement_uq
+    ON unlimited_hour_settlements(panel_id, window_at);
+CREATE INDEX IF NOT EXISTS unlimited_hour_settlement_status_idx
+    ON unlimited_hour_settlements(status, window_at);
+
 CREATE TABLE IF NOT EXISTS discounts (
     code       TEXT PRIMARY KEY,
     percent    INTEGER NOT NULL DEFAULT 0,
