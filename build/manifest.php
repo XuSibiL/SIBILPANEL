@@ -12,6 +12,7 @@ return [
     'db/30-schema.php',
     'config/40-settings.php',
     'services/50-telegram.php',
+    'services/57-ui.php',
     'core/60-state.php',
     'services/65-rbac.php',
     'services/66-support-replies.php',

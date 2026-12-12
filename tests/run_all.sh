@@ -29,6 +29,7 @@ tests=(
   "php tests/test_rbac_force_join.php"
   "php tests/test_gateway_usage_and_nav.php"
   "php tests/test_nav_back_sections.php"
+  "php tests/test_ui_menu_and_rich.php"
   "bash tests/test_cli_safety.sh"
 )
 

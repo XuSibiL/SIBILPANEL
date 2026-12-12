@@ -378,6 +378,11 @@ final class Tg
 
     public static function answer(string $callbackId, string $text = '', bool $alert = false): void
     {
+        /* اجرای دکمه از راه متن (کیبورد پایین) شناسهٔ callback ندارد؛
+           درخواست answerCallbackQuery با شناسهٔ خالی خطاست. */
+        if ($callbackId === '') {
+            return;
+        }
         if (self::$pendingAnswer !== null && self::$pendingAnswer === $callbackId) {
             self::$pendingAnswer = null;
         }
@@ -425,6 +430,64 @@ final class Tg
         $result = self::call('copyMessage', ['chat_id' => $chat, 'from_chat_id' => $fromChat,
             'message_id' => $messageId]);
         return is_array($result) && (($result['ok'] ?? false) === true);
+    }
+
+    /**
+     * پیام تازه با کیبورد پایین ربات (ReplyKeyboardMarkup).
+     * کیبورد پایین را نمی‌شود به editMessageText چسباند، پس همیشه پیام تازه است.
+     */
+    public static function sendWithReply(int|string $chat, string $text, array $replyMarkup): ?int
+    {
+        $params = ['chat_id' => $chat, 'text' => $text, 'parse_mode' => 'HTML',
+                   'disable_web_page_preview' => true, 'reply_markup' => $replyMarkup];
+        $result = self::call('sendMessage', $params);
+        return (int) ($result['result']['message_id'] ?? 0);
+    }
+
+    /**
+     * پیام «rich» — دکمه‌ها داخل خود پیام (Bot API 10.3+, RichBlockButtons).
+     * خروجی true یعنی تلگرام قبول کرد؛ در هر خطایی false برمی‌گردد تا
+     * فراخواننده همان پیام معمولی را بفرستد.
+     */
+    public static function rich(int|string $chat, ?int $messageId, array $richMessage,
+                                ?array $inlineRows = null): bool
+    {
+        $params = ['chat_id' => $chat, 'rich_message' => $richMessage, 'parse_mode' => 'HTML',
+                   'disable_web_page_preview' => true];
+        if ($inlineRows !== null) {
+            $kb = kb_ensure_back(kb_clean($inlineRows));
+            if ($kb !== null) {
+                $params['reply_markup'] = ['inline_keyboard' => $kb];
+            }
+        }
+        $first = true;
+        if ($messageId !== null && $messageId > 0) {
+            $edit = $params;
+            $edit['message_id'] = $messageId;
+            $result = self::call('editMessageText', $edit);
+            if ($result !== null && (($result['ok'] ?? false) === true
+                    || str_contains((string) ($result['description'] ?? ''), 'not modified'))) {
+                return true;
+            }
+            $first = false;
+        }
+        $send = $params;
+        unset($send['parse_mode']);
+        $result = self::call('sendRichMessage', $send);
+        if ($result !== null && (($result['ok'] ?? false) === true)) {
+            return true;
+        }
+        $description = (string) ($result['description'] ?? '');
+        if ($first || $description !== '') {
+            log_line('info', 'rich buttons unavailable, falling back', ['why' => $description]);
+            if ($description !== '' && (str_contains($description, 'not found')
+                    || str_contains($description, 'unknown')
+                    || str_contains($description, 'unsupported')
+                    || str_contains($description, 'BUTTONS'))) {
+                set_put('ui_rich_buttons', '0');   // یک بار بس است؛ دیگر تلاش نمی‌کنیم
+            }
+        }
+        return false;
     }
 
     /** سنجاق / لغو سنجاق پیام در چت کاربر */
@@ -663,15 +726,21 @@ function http_request(string $method, string $url, array $headers = [], ?string 
  */
 function auto_style(string $seed): string
 {
-    $palette = ['primary', 'success', 'danger', 'primary', 'success'];
-    $hash = (int) sprintf('%u', crc32($seed));
-    return $palette[$hash % count($palette)];
+    /* از v3.20.0 رنگ‌ها ثابت و معنایی‌اند: آبی پیش‌فرض، قرمز فقط برای
+       خرید/حذف/تعلیق/لغو. رنگ دیگر با هشِ نام دکمه نمی‌پرد. */
+    return function_exists('ui_style_for') ? ui_style_for($seed) : 'primary';
 }
 
 function btn(string $text, ?string $data = null, ?string $url = null, string $style = 'auto'): array
 {
     if ($style === 'auto') {
-        $style = auto_style($text . '|' . (string) $data . '|' . (string) $url);
+        $style = function_exists('ui_style_for')
+            ? ui_style_for($text, (string) $data, 'auto') : 'primary';
+    } else {
+        /* رنگ دستی هم از فیلتر می‌گذرد تا رنگ‌ها یک‌دست بمانند
+           (سبز فقط برای تأییدهای ✅، بقیه آبی/قرمز معنایی). */
+        $style = function_exists('ui_style_for')
+            ? ui_style_for($text, (string) $data, $style) : $style;
     }
     $button = ['text' => $text];
     if ($data !== null) {

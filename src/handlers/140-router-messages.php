@@ -122,6 +122,18 @@ function handle_message_inner(array $message): void
         return;
     }
 
+    /* ── کیبورد پایین ربات (v3.20.0) ─────────────────────────────────────
+       متن هر دکمهٔ کیبورد به همان callback قبلی خودش وصل است؛ یعنی هیچ کارکردی
+       عوض نشده و فقط جای دکمه از «شیشه داخل پیام» به «کیبورد پایین» رفته. */
+    if ($text !== '' && !str_starts_with($text, '/')) {
+        $menuData = ui_text_to_data($uid, $text);
+        if ($menuData !== '') {
+            State::clear($uid);
+            ui_dispatch_text($chatId, $uid, $menuData);
+            return;
+        }
+    }
+
     /* ── بازگردانی بکاپ: مالک فایل sibil-backup-*.sqlite3 را می‌فرستد ──── */
     $doc = $message['document'] ?? null;
     if (is_array($doc) && !empty($doc['file_id']) && admin_can($uid, 'full')) {

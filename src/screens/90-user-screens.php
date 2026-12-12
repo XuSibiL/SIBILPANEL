@@ -61,9 +61,13 @@ function home_kb(int $uid): array
     return kb_clean($rows);
 }
 
+/**
+ * صفحهٔ اصلی: منو به کیبورد پایین ربات می‌رود (خواستهٔ مالک، مثل ربات میرزا).
+ * دکمه‌ها دقیقاً همان دکمه‌های قبلی‌اند و همان callback را صدا می‌زنند.
+ */
 function show_home(int|string $chat, ?int $messageId, int $uid): void
 {
-    Tg::show($chat, $messageId, home_text($uid), home_kb($uid));
+    ui_send_reply_menu($chat, $messageId, home_text($uid), home_kb($uid), 'یک بخش را انتخاب کنید');
 }
 
 function buy_categories_kb(): array
@@ -88,7 +92,7 @@ function buy_categories_kb(): array
         }
         $rows[] = [btn(cat_label($cat), "buy:cat:$cid", null, 'primary')];
     }
-    $rows[] = [btn('« بازگشت', 'home', null, 'danger')];
+    $rows[] = [btn('« بازگشت', 'home')];
     return $rows;
 }
 
@@ -105,10 +109,13 @@ function screen_buy(int|string $chat, ?int $messageId, int $uid): void
         return;
     }
     [$free, $bought, $used] = slots_total($uid);
-    Tg::show($chat, $messageId,
-        "🛒 <b>خرید پنل</b>\n\n"
+    $html = "🛒 <b>خرید پنل</b>\n\n"
         . '🧩 اسلات آزاد: <b>' . fa_digits(slots_available($uid)) . "</b>\n\n"
-        . 'یک دسته را انتخاب کنید:', $rows);
+        . 'یک دسته را انتخاب کنید:';
+    /* دکمه‌ها داخل خودِ پیام (مثل «اطلاعات اتصال» در ربات‌های دیگر) */
+    ui_rich_screen($chat, $messageId, '🛒 خرید پنل',
+        ['🧩 اسلات آزاد: ' . fa_digits(slots_available($uid)), 'یک دسته را انتخاب کنید:'],
+        $rows, $html);
 }
 
 function screen_buy_category(int|string $chat, ?int $messageId, int $categoryId): void
@@ -138,10 +145,10 @@ function screen_buy_category(int|string $chat, ?int $messageId, int $categoryId)
             [[btn('« دسته‌های دیگر', 'menu:buy', null, 'danger')]]);
         return;
     }
-    $rows[] = [btn('« بازگشت', 'menu:buy', null, 'danger')];
-    Tg::show($chat, $messageId,
-        ($cat === null ? '🗂 سایر محصولات' : cat_label($cat)) . "\n\nیک محصول را انتخاب کنید:",
-        $rows);
+    $rows[] = [btn('« بازگشت', 'menu:buy')];
+    $head = $cat === null ? '🗂 سایر محصولات' : cat_label($cat);
+    ui_rich_screen($chat, $messageId, $head, ['یک محصول را انتخاب کنید:'], $rows,
+        $head . "\n\nیک محصول را انتخاب کنید:");
 }
 
 /** نمایش کوتاه مبلغ به تومان برای کارت محصول؛ مبلغ از تنظیمات مدیر می‌آید. */

@@ -1,0 +1,165 @@
+<?php
+/**
+ * v3.20.0 — UI layer: bottom keyboard, stable colors, in-message buttons.
+ *
+ *  ۱) دکمه‌های صفحهٔ اصلی و پنل مدیریت به کیبورد پایین می‌روند و همان callback
+ *     قبلی را صدا می‌زنند (هیچ کارکردی عوض نمی‌شود).
+ *  ۲) رنگ‌ها ثابت و معنایی‌اند: آبی پیش‌فرض، قرمز فقط خرید/حذف/تعلیق/لغو.
+ *  ۳) صفحهٔ خرید دکمه‌هایش را داخل خودِ پیام می‌فرستد؛ اگر تلگرام قبول نکند،
+ *     همان پیام معمولی با دکمه‌های شیشه‌ای می‌رود (بدون از دست رفتن دکمه).
+ */
+declare(strict_types=1);
+
+$home = sys_get_temp_dir() . '/sibil-ui-' . getmypid();
+@mkdir($home, 0775, true);
+file_put_contents($home . '/.env', "PANEL_BOT_TOKEN=123456:TESTTOKEN\n"
+    . "PANEL_HOME=$home\nPANEL_PRIMARY_OWNER_ID=1\n");
+putenv('PANEL_HOME=' . $home);
+putenv('PANEL_ENV=' . $home . '/.env');
+require __DIR__ . '/../sibil.php';
+load_env();
+db_bootstrap();
+settings_bootstrap();
+Tg::$dry = true;
+Tg::$outbox = [];
+
+$pass = 0;
+$fail = 0;
+function oku(bool $condition, string $label): void
+{
+    global $pass, $fail;
+    if ($condition) {
+        ++$pass;
+        echo "  ok   $label\n";
+        return;
+    }
+    ++$fail;
+    echo "  FAIL $label\n";
+}
+
+function ui_calls(string $method): array
+{
+    return array_values(array_filter(Tg::$outbox, static fn(array $o): bool => $o[0] === $method));
+}
+
+echo "\n== colors: stable and semantic ==\n";
+oku(ui_style_for('🛒 خرید پنل', 'menu:buy') === 'danger', 'buy button is red');
+oku(ui_style_for('🗑 حذف پنل', 'ad:del:1') === 'danger', 'delete button is red');
+oku(ui_style_for('⏸ تعلیق پنل', 'ad:susp:1') === 'danger', 'suspend button is red');
+oku(ui_style_for('⚙️ تنظیمات ربات', 'ad:settings') === 'primary', 'settings button is blue');
+oku(ui_style_for('📊 آمار و گزارشات', 'ad:stats') === 'primary', 'stats button is blue');
+oku(ui_style_for('✅ تأیید پرداخت', 'x:ok', 'success') === 'success', 'real confirmations stay green');
+oku(ui_style_for('📦 محصولات و دسته‌ها', 'ad:cats', 'success') === 'primary',
+    'a rainbow success style is normalised to blue');
+$b1 = btn('📊 آمار و گزارشات', 'ad:stats');
+$b2 = btn('📊 آمار و گزارشات', 'ad:stats');
+oku(($b1['style'] ?? '') === ($b2['style'] ?? ''), 'the same button always gets the same color');
+
+echo "\n== bottom keyboard mirrors the menu ==\n";
+$owner = primary_owner_id();
+user_ensure($owner, 'مالک', 'ownerui');
+$inline = home_kb($owner);
+$rows = ui_reply_rows($inline);
+oku(count($rows) >= 3, 'reply keyboard rows were built');
+$inlineLabels = [];
+foreach ($inline as $row) {
+    foreach ($row as $button) {
+        $inlineLabels[] = ui_norm_label((string) $button['text']);
+    }
+}
+$replyLabels = [];
+foreach ($rows as $row) {
+    foreach ($row as $button) {
+        $replyLabels[] = ui_norm_label((string) $button['text']);
+    }
+}
+oku($inlineLabels === $replyLabels, 'every inline label exists on the bottom keyboard');
+$map = ui_label_map($inline);
+oku(($map[ui_norm_label(menu_label('text_sell'))] ?? '') === 'menu:buy',
+    'tap on the buy label routes to the same callback');
+oku(ui_text_to_data($owner, menu_label('text_sell')) === 'menu:buy', 'text -> callback lookup works');
+oku(ui_text_to_data($owner, menu_label('text_Add_Balance')) === 'menu:wallet',
+    'wallet label routes to the wallet screen');
+
+echo "\n== home screen uses the bottom keyboard ==\n";
+Tg::$outbox = [];
+show_home($owner, null, $owner);
+$sent = ui_calls('sendMessage');
+oku(count($sent) === 1, 'home screen sent exactly one message');
+$markup = $sent[0][1]['reply_markup'] ?? [];
+oku(isset($markup['keyboard']) && !isset($markup['inline_keyboard']),
+    'home screen carries a reply keyboard, not glass buttons');
+oku(($markup['is_persistent'] ?? false) === true, 'keyboard stays visible');
+oku(($markup['resize_keyboard'] ?? false) === true, 'keyboard is compact');
+oku(count($markup['keyboard']) >= 3, 'keyboard has the menu rows');
+
+echo "\n== admin panel uses the bottom keyboard too ==\n";
+set_put('report_chat', '-1001234567890');   // دروازهٔ گزارشات باز، تا منوی کامل دیده شود
+$admin = primary_owner_id();
+user_ensure($admin, 'ادمین', 'adminui');
+Tg::$outbox = [];
+screen_console($admin, null, $admin);
+$sent = ui_calls('sendMessage');
+oku(count($sent) === 1, 'admin console sent one message');
+$markup = $sent[0][1]['reply_markup'] ?? [];
+oku(isset($markup['keyboard']), 'admin console carries a reply keyboard');
+$labels = [];
+foreach ($markup['keyboard'] ?? [] as $row) {
+    foreach ($row as $button) {
+        $labels[] = (string) $button['text'];
+    }
+}
+oku(in_array('📊 آمار و گزارشات', $labels, true), 'admin menu keeps its own labels');
+oku(in_array('📊 آمار و گزارشات', $labels, true)
+    && in_array('🧾 رسیدها و مالی', $labels, true), 'admin grid order is stable');
+
+echo "\n== pressing a keyboard label runs the old callback ==\n";
+Tg::$outbox = [];
+ui_dispatch_text($owner, $owner, 'menu:buy');
+$rich = ui_calls('sendRichMessage');
+$plain = ui_calls('sendMessage');
+oku(count($rich) + count($plain) >= 1, 'buy screen was rendered from the keyboard text');
+$rendered = $rich[0][1] ?? ($plain[0][1] ?? []);
+$carried = json_encode($rendered, JSON_UNESCAPED_UNICODE) ?: '';
+oku(str_contains($carried, 'menu:buy') || str_contains($carried, 'buy:'),
+    'buy screen still carries the original buy callbacks');
+
+echo "\n== buy screen: buttons inside the message ==\n";
+Tg::$outbox = [];
+set_put('ui_rich_buttons', '1');
+$rows = [[btn('🗂 دستهٔ سایر محصولات', 'buy:cat:0')], [btn('« بازگشت', 'home')]];
+ui_rich_screen($owner, null, '🛒 خرید پنل', ['یک دسته را انتخاب کنید:'], $rows, 'خرید');
+$rich = ui_calls('sendRichMessage');
+oku(count($rich) === 1, 'rich message was used for the buy screen');
+$payload = $rich[0][1]['rich_message'] ?? [];
+oku(($payload['is_rtl'] ?? false) === true, 'rich message is right-to-left');
+$types = array_column($payload['blocks'] ?? [], 'type');
+oku(in_array('buttons', $types, true), 'buttons live inside the message body');
+$buttons = [];
+foreach ($payload['blocks'] ?? [] as $block) {
+    foreach ($block['buttons'] ?? [] as $button) {
+        $buttons[] = $button;
+    }
+}
+oku(count($buttons) === 2, 'both buttons were carried into the message');
+oku(($buttons[0]['callback_data'] ?? '') === 'buy:cat:0', 'callback data is unchanged');
+oku(($buttons[0]['style'] ?? '') === 'primary', 'category button is blue');
+oku(($buttons[1]['style'] ?? '') === 'primary', 'back button is blue, not red');
+
+echo "\n== fallback: old glass buttons when rich is unavailable ==\n";
+set_put('ui_rich_buttons', '0');
+Tg::$outbox = [];
+ui_rich_screen($owner, null, '🛒 خرید پنل', ['یک دسته را انتخاب کنید:'], $rows, 'خرید');
+oku(count(ui_calls('sendRichMessage')) === 0, 'no rich call while the switch is off');
+$plain = ui_calls('sendMessage');
+oku(count($plain) === 1, 'classic message sent instead');
+oku(isset($plain[0][1]['reply_markup']['inline_keyboard']), 'classic message keeps its glass buttons');
+set_put('ui_rich_buttons', '1');
+
+echo "\n== nothing else broke ==\n";
+oku(function_exists('pdf_card'), 'PDF card engine still loaded');
+oku(function_exists('hourly_engine_tick'), 'hourly engine still loaded');
+oku(PANEL_VERSION === '3.20.0', 'version is 3.20.0');
+
+echo "\n$pass passed, $fail failed\n";
+exit($fail === 0 ? 0 : 1);

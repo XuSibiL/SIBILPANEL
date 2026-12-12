@@ -132,23 +132,22 @@ function console_kb(?int $uid = null): array
             [btn('🔙 بازگشت به منوی کاربری', 'home', null, 'danger')],
         ]);
     }
+    /* ترتیب ثابت و رنگ یک‌دست: همه آبی، فقط کارهای حساس قرمز/سبزِ معنایی.
+       ۱) دیدن و پول  ۲) کاربر و محصول  ۳) پنل و تنظیمات  ۴) ارتباط و ابزار */
     $rows = [
-        [btn('📊 آمار و گزارشات', 'ad:stats', null, 'primary'),
-         btn('🧾 رسیدها و مالی', 'ad:finance', null, 'primary')],
-        [btn('👥 مدیریت کاربران', 'ad:users', null, 'primary'),
-         btn('📦 محصولات و دسته‌ها', 'ad:cats', null, 'primary')],
-        [btn('🔌 پنل‌های پاسارگاد', 'ad:panel', null, 'primary'),
-         btn('⚙️ تنظیمات ربات', 'ad:settings', null, 'primary')],
-        [btn('🔍 جستجوی سفارشات', 'ad:find', null, 'primary'),
-         btn('📢 پیام همگانی', 'ad:broadcast', null, 'success')],
-        [btn('📢 قفل کانال اجباری', 'ad:fj', null, 'success')],
+        [btn('📊 آمار و گزارشات', 'ad:stats'), btn('🧾 رسیدها و مالی', 'ad:finance')],
+        [btn('👥 مدیریت کاربران', 'ad:users'), btn('📦 محصولات و دسته‌ها', 'ad:cats')],
+        [btn('🔌 پنل‌های پاسارگاد', 'ad:panel'), btn('🏢 پنل‌های فروخته‌شده', 'ad:panels')],
+        [btn('⚙️ تنظیمات ربات', 'ad:settings'), btn('💳 درگاه‌های پرداخت', 'ad:pay')],
+        [btn('🔍 جستجوی سفارشات', 'ad:find'), btn('📢 پیام همگانی', 'ad:broadcast')],
+        [btn('📢 قفل کانال اجباری', 'ad:fj'), btn('💾 بکاپ', 'ad:backup')],
     ];
     /* فقط مالک اصلی می‌تواند به نقش‌ها دست بزند؛ هم‌مالک منوی کامل دارد اما
        هرگز نمی‌تواند مالک یا هم‌مالک دیگری را عزل کند. */
     if (admin_can_manage_roles($uid)) {
-        $rows[] = [btn('👥 تعیین مالک و ادمین‌ها', 'ad:staff', null, 'success')];
+        $rows[] = [btn('👥 تعیین مالک و ادمین‌ها', 'ad:staff')];
     }
-    $rows[] = [btn('🔙 بازگشت به منوی کاربری', 'home', null, 'danger')];
+    $rows[] = [btn('🔙 بازگشت به منوی کاربری', 'home')];
     return kb_clean($rows);
 }
 
@@ -183,7 +182,9 @@ function screen_console(int|string $chat, ?int $messageId, ?int $uid = null): vo
     $GLOBALS['panel_console_root'] = true;
     try {
         $actor = console_actor_id($uid);
-        Tg::show($chat, $messageId, console_home_text($actor), console_kb($actor));
+        /* منوی پنل مدیریت هم مثل منوی کاربر به کیبورد پایین می‌رود */
+        ui_send_reply_menu($chat, $messageId, console_home_text($actor),
+            console_kb($actor), 'یک بخش مدیریتی را انتخاب کنید');
     } finally {
         $GLOBALS['panel_console_root'] = false;
     }

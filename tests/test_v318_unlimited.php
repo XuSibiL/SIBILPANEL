@@ -12,6 +12,10 @@ require __DIR__ . '/../sibil.php';
 load_env();
 db_bootstrap();
 settings_bootstrap();
+/* v3.20.0: صفحهٔ خرید دکمه‌ها را داخل خود پیام (rich) می‌فرستد. این تست
+   برچسب‌ها را در دکمه‌های شیشه‌ای بررسی می‌کند، پس حالت کلاسیک را روشن می‌کند —
+   هر دو مسیر یک برچسب و یک callback دارند. */
+set_put('ui_rich_buttons', '0');
 Tg::$dry = true;
 
 $pass = 0;
