@@ -1,5 +1,17 @@
 <?php
 declare(strict_types=1);
+
+function ui_test_buttons(array $msg): array {
+    $out = [];
+    if (isset($msg['reply_markup']['inline_keyboard'])) {
+        foreach ($msg['reply_markup']['inline_keyboard'] as $row) { foreach ($row as $b) { $out[] = (string)($b['callback_data'] ?? ''); } }
+    }
+    foreach (($msg['rich_message']['blocks'] ?? []) as $blk) {
+        if (($blk['type'] ?? '') !== 'buttons') { continue; }
+        foreach ($blk['buttons'] as $b) { $out[] = (string)($b['callback_data'] ?? ''); }
+    }
+    return $out;
+}
 $home=sys_get_temp_dir().'/sibil-sibilpay-'.getmypid();@mkdir($home,0775,true);
 file_put_contents($home.'/.env',"PANEL_BOT_TOKEN=123456:TESTTOKEN\nPANEL_HOME=$home\nPANEL_PRIMARY_OWNER_ID=1\nPANEL_BOT_NAME=Test\n");
 putenv('PANEL_HOME='.$home);putenv('PANEL_ENV='.$home.'/.env');
@@ -80,8 +92,9 @@ $mode='redirect';$ro=so();$rr=pay_start($ro,'sibilpay');oks(!$rr['ok']&&str_cont
 $mode='normal';$po=so();$pr=pay_start($po,'sibilpay');$pp=pay_get((int)$pr['payment']);
 set_put('pay_sibilpay_endpoint','https://other.example.com');set_put('pay_sibilpay_key','sibil_pay_live_OTHER');$before=count($calls);pay_sibil_process($pp,true);$profile=$calls[$before][0];oks($profile['base']==='https://pay.example.com:2053/api/v1'&&$profile['api_key']==='sibil_pay_live_TEST','site/key changes preserve original invoice connection');
 set_put('pay_sibilpay_endpoint','https://pay.example.com:2053');set_put('pay_sibilpay_key','sibil_pay_live_TEST');
-Tg::$outbox=[];screen_pay_gateway(1,null,'sibilpay');$msg=Tg::$outbox[count(Tg::$outbox)-1][1];$kb=$msg['reply_markup']['inline_keyboard'];$cbs=[];foreach($kb as$row)foreach($row as$btn)$cbs[]=$btn['callback_data']??'';
-oks(count($cbs)===7&&!in_array('ad:pay:sibilpay:key2',$cbs,true)&&!in_array('ad:pay:sibilpay:daily',$cbs,true)&&!in_array('ad:pay:sibilpay:test',$cbs,true),'admin UI exactly six requested controls plus back');
+set_put('ui_rich_buttons','0');Tg::$outbox=[];screen_pay_gateway(1,null,'sibilpay');$msg=Tg::$outbox[count(Tg::$outbox)-1][1];$kb=$msg['reply_markup']['inline_keyboard'];$cbs=ui_test_buttons($msg);
+$hasRoot=in_array('ad:root',$cbs,true)&&in_array('nav:back:ad',$cbs,true);
+oks(count($cbs)===8&&!in_array('ad:pay:sibilpay:key2',$cbs,true)&&!in_array('ad:pay:sibilpay:daily',$cbs,true)&&!in_array('ad:pay:sibilpay:test',$cbs,true),'admin UI exactly six requested controls plus the two back buttons');
 oks(str_contains($msg['text'],'@sibilpay')&&!str_contains($msg['text'],'sibil_pay_live_TEST'),'requested tutorial shown without revealing credential');
 wiz_finish(1,['flow'=>'gwfield','ctx'=>['gw'=>'sibilpay','field'=>'cashback'],'values'=>['value'=>'101']]);oks(gw_cashback('sibilpay')===7,'cashback above 100 rejected');
 set_put('pay_sibilpay_on','0');wiz_finish(1,['flow'=>'gwfield','ctx'=>['gw'=>'sibilpay','field'=>'key'],'values'=>['value'=>" sibil_pay_live_NEW\nKEY "]]);oks(!gw_on('sibilpay')&&gw_key('sibilpay')==='sibil_pay_live_NEWKEY','saving key normalizes formatting but does not auto-enable gateway');

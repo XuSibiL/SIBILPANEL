@@ -188,6 +188,27 @@ function handle_callback_inner(array $cb): void
 
     Tg::answer_later($cbId);
 
+    /* ── 🏠 بازگشت مستقیم به خانهٔ پنل مدیریت (از هر صفحه‌ای) ─────────── */
+    if ($data === 'ad:root') {
+        if (!is_staff($uid)) {
+            Tg::answer($cbId, '⛔️ فقط برای مدیر', true);
+            return;
+        }
+        nav_set($uid, [], 'ad');
+        $GLOBALS['panel_console_root'] = true;
+        screen_console($chatId, $messageId);
+        return;
+    }
+
+    /* ── 📋 دکمهٔ کپی داخل پیام: متن در بلوک کد می‌آید (لمس = کپی) ─────── */
+    if (str_starts_with($data, 'cp:')) {
+        $value = substr($data, 3);
+        Tg::answer($cbId, '📋 برای کپی، روی متن بزن');
+        Tg::send($chatId, '📋 <b>روی متن زیر بزن تا کپی شود:</b>' . "\n<code>" . e($value) . '</code>',
+            [[btn('« بازگشت', 'home', null, UI_RED)]]);
+        return;
+    }
+
     /* ── منوی کاربر ───────────────────────────────────────────────────── */
     if ($data === 'home') {
         State::clear($uid);
@@ -260,18 +281,14 @@ function handle_callback_inner(array $cb): void
                 if (!set_bool('ref_enabled', true)) {
                     $text .= "\n\n🔴 برنامهٔ دعوت فعلاً خاموش است.";
                 }
+                /* فقط یک دکمه: تلگرام خودش لیست مخاطبین را باز می‌کند */
                 $refRows = [];
                 if ($link !== '') {
-                    $refRows[] = [btn('📤 اشتراک‌گذاری لینک', null,
+                    $refRows[] = [btn('📤 ارسال لینک به دوستان', null,
                         ref_share_url($link, '🎁 با لینک من در ' . bot_name() . ' عضو شو'),
-                        'success')];
-                    $refRows[] = [btn('⚡️ ارسال سریع در تلگرام', null,
-                        ref_share_deeplink($link, '🎁 با لینک من در ' . bot_name() . ' عضو شو'),
-                        'primary')];
-                    $refRows[] = [btn('📋 فرستادن لینک به دوست', 'ref:share', null, 'primary')];
+                        UI_BLUE)];
                 }
-                $refRows[] = [btn('« بازگشت', 'home', null, 'danger')];
-                Tg::show($chatId, $messageId, $text, $refRows);
+                ui_show($chatId, $messageId, $text, $refRows);
                 return;
         }
     }

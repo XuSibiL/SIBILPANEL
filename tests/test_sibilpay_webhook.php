@@ -1,5 +1,17 @@
 <?php
 declare(strict_types=1);
+
+function ui_test_buttons(array $msg): array {
+    $out = [];
+    if (isset($msg['reply_markup']['inline_keyboard'])) {
+        foreach ($msg['reply_markup']['inline_keyboard'] as $row) { foreach ($row as $b) { $out[] = (string)($b['callback_data'] ?? ''); } }
+    }
+    foreach (($msg['rich_message']['blocks'] ?? []) as $blk) {
+        if (($blk['type'] ?? '') !== 'buttons') { continue; }
+        foreach ($blk['buttons'] as $b) { $out[] = (string)($b['callback_data'] ?? ''); }
+    }
+    return $out;
+}
 $home=sys_get_temp_dir().'/sibil-hook-'.getmypid();@mkdir($home,0775,true);
 file_put_contents($home.'/.env',"PANEL_BOT_TOKEN=123456:TESTTOKEN\nPANEL_HOME=$home\nPANEL_PRIMARY_OWNER_ID=1\nPANEL_BOT_NAME=Test\n");
 putenv('PANEL_HOME='.$home);putenv('PANEL_ENV='.$home.'/.env');require __DIR__.'/../sibil.php';
@@ -57,7 +69,7 @@ $order3=create_order(991001,'topup',50000);$c3=pay_start($order3,'sibilpay');$p3
 DB::exec('UPDATE orders SET created_at=? WHERE id=?',[time()-4000,$order3['id']]);DB::exec("UPDATE payments SET status='expire' WHERE id=?",[$p3['id']]);
 $invoices[$s3['remote_id']]['status']='paid';$invoices[$s3['remote_id']]['paid_amount_rial']=500137;pay_sibil_hint($s3['order_ref']);pay_sibil_hook_work((int)$p3['id']);h(balance_of(991001)===$before+109000,'late payment retains existing finance-review rule; webhook cannot force credit');
 h(DB::val('SELECT state FROM sibilpay_invoices WHERE payment_id=?',[$p3['id']])==='late','late payment classified for finance, not discarded');
-Tg::$outbox=[];screen_pay_gateway(1,null,'sibilpay');$last=Tg::$outbox[count(Tg::$outbox)-1][1];$count=0;foreach($last['reply_markup']['inline_keyboard']as$row)$count+=count($row);h($count===7&&str_contains($last['text'],'وبهوک'),'same six settings and Back; webhook status is text only');
+set_put('ui_rich_buttons','0');Tg::$outbox=[];screen_pay_gateway(1,null,'sibilpay');$last=Tg::$outbox[count(Tg::$outbox)-1][1];$count=count(ui_test_buttons($last));h($count===8&&str_contains($last['text'],'وبهوک'),'same six settings and the two back buttons; webhook status is text only');
 // Full signed + rounded settlement, independent new invoice.
 $co=pay_start(create_order(991001,'topup',30000),'sibilpay');$pp=pay_get((int)$co['payment']);$ss=DB::one('SELECT * FROM sibilpay_invoices WHERE payment_id=?',[$pp['id']]);
 $endpoint=DB::one('SELECT * FROM sibilpay_hook_endpoints WHERE scope=?',[pay_sibil_hook_fingerprint()]);

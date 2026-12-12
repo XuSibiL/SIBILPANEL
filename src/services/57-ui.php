@@ -320,7 +320,17 @@ function ui_rows_rich_safe(array $rows): bool
             if ($count > 40) {
                 return false;
             }
-            if (isset($button['copy_text']) || isset($button['web_app'])
+            if (isset($button['copy_text'])) {
+                /* دکمهٔ کپی هم داخل پیام می‌رود: متن کپی به callback تبدیل
+                   می‌شود و ربات همان مقدار را در یک بلوک کد می‌فرستد (لمس =
+                   کپی). اگر متن بلندتر از حد تلگرام باشد، همان اینلاین می‌ماند. */
+                $copy = (string) ($button['copy_text']['text'] ?? '');
+                if ($copy === '' || strlen('cp:' . $copy) > 64) {
+                    return false;
+                }
+                continue;
+            }
+            if (isset($button['web_app'])
                 || isset($button['login_url']) || isset($button['switch_inline_query'])) {
                 return false;
             }
@@ -455,6 +465,16 @@ function ui_inline_nodes(string $line): string|array|null
  */
 function ui_show(int|string $chat, ?int $messageId, string $html, ?array $kb = null): void
 {
+    $GLOBALS['ui_rich_try'] = true;
+    try {
+        ui_show_inner($chat, $messageId, $html, $kb);
+    } finally {
+        $GLOBALS['ui_rich_try'] = false;
+    }
+}
+
+function ui_show_inner(int|string $chat, ?int $messageId, string $html, ?array $kb = null): void
+{
     if (!ui_rich_enabled()) {
         Tg::show($chat, $messageId, $html, $kb);
         return;
@@ -469,6 +489,7 @@ function ui_show(int|string $chat, ?int $messageId, string $html, ?array $kb = n
         Tg::show($chat, $messageId, $html, $kb);
         return;
     }
+    $rows = ui_copy_to_callback($rows);
     foreach (ui_rich_blocks($rows) as $block) {
         $blocks[] = $block;
     }
@@ -482,4 +503,56 @@ function ui_show(int|string $chat, ?int $messageId, string $html, ?array $kb = n
     if (!Tg::rich($chat, $messageId, ['blocks' => $blocks, 'is_rtl' => true])) {
         Tg::show($chat, $messageId, $html, $kb);
     }
+}
+
+/** دکمهٔ کپی → دکمهٔ داخل پیام با callback کوچک `cp:<متن>` */
+function ui_copy_to_callback(array $rows): array
+{
+    foreach ($rows as $rowIndex => $row) {
+        if (!is_array($row)) {
+            continue;
+        }
+        foreach ($row as $buttonIndex => $button) {
+            if (!is_array($button) || !isset($button['copy_text'])) {
+                continue;
+            }
+            $value = (string) ($button['copy_text']['text'] ?? '');
+            if ($value === '' || strlen('cp:' . $value) > 64) {
+                continue;
+            }
+            $style = (string) ($button['style'] ?? UI_GREEN);
+            $rows[$rowIndex][$buttonIndex] = btn((string) ($button['text'] ?? '📋 کپی'),
+                'cp:' . $value, null, $style);
+        }
+    }
+    return $rows;
+}
+
+/**
+ * آیا این دکمه‌ها را می‌شود داخل پیام آورد؟ (هم صفحه‌های کاربر، هم پنل مدیریت)
+ * تا هیچ دکمهٔ شیشه‌ای باقی نماند؛ صفحهٔ خانهٔ پنل مدیریت با کیبورد پایین
+ * کار می‌کند و از این مسیر رد نمی‌شود.
+ */
+function ui_user_rows(?array $kb): bool
+{
+    if ($kb === null || $kb === []) {
+        return false;
+    }
+    if (!empty($GLOBALS['panel_console_root'])) {
+        return false;
+    }
+    $count = 0;
+    foreach ($kb as $row) {
+        if (!is_array($row)) {
+            return false;
+        }
+        foreach ($row as $button) {
+            if (!is_array($button)) {
+                return false;
+            }
+            $count++;
+            $data = (string) ($button['callback_data'] ?? '');
+        }
+    }
+    return $count > 0;
 }

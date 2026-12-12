@@ -212,8 +212,20 @@ oku(($blocks[0]['text'][1]['type'] ?? '') === 'bold', 'bold text is kept as a bo
 oku(($blocks[1]['text'] ?? '') === 'خط دوم', 'second line is plain text');
 oku(ui_html_blocks('<a href="https://x">لینک</a>') === null,
     'unsupported markup falls back instead of guessing');
-oku(ui_rows_rich_safe([[copy_btn('کپی', '12345')]]) === false,
-    'copy buttons keep the classic keyboard');
+oku(ui_rows_rich_safe([[copy_btn('کپی', '12345')]]) === true,
+    'copy buttons can live inside the message');
+$conv = ui_copy_to_callback([[copy_btn('📋 کپی شماره کارت', '6104337812345678')]]);
+oku(($conv[0][0]['callback_data'] ?? '') === 'cp:6104337812345678',
+    'copy button becomes a cp: callback');
+oku(!isset($conv[0][0]['copy_text']), 'no copy_text is left behind');
+oku(ui_rows_rich_safe([[copy_btn('کپی', str_repeat('1', 80))]]) === false,
+    'a very long copy value still falls back to the classic keyboard');
+Tg::$outbox = [];
+handle_callback_inner(['id' => '', 'from' => ['id' => $owner, 'first_name' => 'm'],
+    'message' => ['chat' => ['id' => $owner, 'type' => 'private'], 'message_id' => 0],
+    'data' => 'cp:6104337812345678']);
+$cp = json_encode(Tg::$outbox, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '';
+oku(str_contains($cp, '<code>6104337812345678</code>'), 'cp: sends the value in a code block');
 
 
 echo "\n== admin back walks one step: sub-page -> console -> user panel ==\n";
@@ -238,10 +250,53 @@ $end = json_encode(Tg::$outbox, JSON_UNESCAPED_UNICODE) ?: '';
 oku(str_contains($end, 'خوش آمدید') || str_contains($end, 'سلام'),
     'the next back leaves the admin panel for the user panel');
 
+
+echo "\n== admin panel: two back buttons on every page ==\n";
+DB::exec('DELETE FROM nav_stack WHERE uid=?', [$owner]);
+Tg::$outbox = [];
+handle_callback_inner(['id' => '', 'from' => ['id' => $owner, 'first_name' => 'm'],
+    'message' => ['chat' => ['id' => $owner, 'type' => 'private'], 'message_id' => 0],
+    'data' => 'ad:home']);
+$homeKb = json_encode(Tg::$outbox, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '';
+oku(isset($homeKb) && str_contains($homeKb, 'keyboard'),
+    'admin home draws the bottom keyboard');
+/* دکمهٔ «🔙 بازگشت» منوی مدیریت: یک قدم عقب، و چون تاریخچه خالی است
+   یعنی خروج از پنل و رسیدن به صفحهٔ اول ربات. */
+DB::exec('DELETE FROM nav_stack WHERE uid=?', [$owner]);
+Tg::$outbox = [];
+ui_dispatch_text($owner, $owner, ui_text_to_data($owner, '🔙 بازگشت'));
+$homeScreen = json_encode(Tg::$outbox, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '';
+oku(str_contains($homeScreen, 'خوش آمدید') || str_contains($homeScreen, 'سلام'),
+    'the back key in the admin menu returns to the bot first screen');
+handle_callback_inner(['id' => '', 'from' => ['id' => $owner, 'first_name' => 'm'],
+    'message' => ['chat' => ['id' => $owner, 'type' => 'private'], 'message_id' => 0],
+    'data' => 'ad:panels']);
+$subKb = json_encode(Tg::$outbox, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '';
+oku(str_contains($subKb, 'ad:root'), 'admin sub-page has the jump-to-admin-menu button');
+oku(str_contains($subKb, 'nav:back:ad'), 'admin sub-page has the one-step-back button');
+Tg::$outbox = [];
+handle_callback_inner(['id' => '', 'from' => ['id' => $owner, 'first_name' => 'm'],
+    'message' => ['chat' => ['id' => $owner, 'type' => 'private'], 'message_id' => 0],
+    'data' => 'ad:root']);
+$rootKb = json_encode(Tg::$outbox, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '';
+oku(str_contains($rootKb, 'پنل مدیریت'), 'ad:root opens the admin menu');
+oku(nav_state($owner)['ad'] === [], 'ad:root clears the admin history');
+
+
+echo "\n== admin pages also use in-message buttons ==\n";
+set_put('ui_rich_buttons', '1');
+Tg::$outbox = [];
+handle_callback_inner(['id' => '', 'from' => ['id' => $owner, 'first_name' => 'm'],
+    'message' => ['chat' => ['id' => $owner, 'type' => 'private'], 'message_id' => 0],
+    'data' => 'ad:panels']);
+$adm = json_encode(Tg::$outbox, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '';
+oku(str_contains($adm, 'rich_message'), 'an admin sub-page renders its buttons inside the message');
+oku(str_contains($adm, 'ad:root'), 'the jump-to-admin-menu button survives the conversion');
+
 echo "\n== nothing else broke ==\n";
 oku(function_exists('pdf_card'), 'PDF card engine still loaded');
 oku(function_exists('hourly_engine_tick'), 'hourly engine still loaded');
-oku(PANEL_VERSION === '3.21.0', 'version is 3.21.0');
+oku(PANEL_VERSION === '3.22.0', 'version is 3.22.0');
 
 echo "\n$pass passed, $fail failed\n";
 exit($fail === 0 ? 0 : 1);

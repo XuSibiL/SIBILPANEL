@@ -249,6 +249,12 @@ final class Tg
     /** ادیت اگر شد، وگرنه پیام تازه — همان رفتار show() در نسخهٔ پایتون */
     public static function show(int|string $chat, ?int $messageId, string $text, ?array $kb = null): void
     {
+        /* صفحه‌های کاربر خودکار «داخل‌پیامی» می‌شوند؛ پنل مدیریت دست‌نخورده
+           می‌ماند. اگر رندر rich ممکن نباشد، همین تابع مثل قبل ادامه می‌دهد. */
+        if (empty($GLOBALS['ui_rich_try']) && ui_rich_enabled() && ui_user_rows($kb)) {
+            ui_show($chat, $messageId, $text, $kb);
+            return;
+        }
         $kb = kb_ensure_back(kb_clean($kb));
         if ($messageId) {
             $result = self::call('editMessageText', [
@@ -1015,7 +1021,9 @@ function kb_ensure_back(?array $rows): ?array
     $isRoot = false;
     $hasBack = false;
     if (!empty($GLOBALS['panel_console_root'])) {
-        return $rows;   // صفحهٔ اول پنل مدیریت، بدون دکمهٔ بازگشت
+        /* خانهٔ پنل مدیریت: «بازگشت» یعنی صفحهٔ اول ربات */
+        $rows[] = [btn('🏠 بازگشت به صفحهٔ اصلی', 'home', null, UI_RED)];
+        return $rows;
     }
     if (!empty($GLOBALS['panel_kb_locked'])) {
         return $rows;   // مرحلهٔ فرم: فقط «❌ انصراف»، نه بازگشت اضافه
@@ -1051,6 +1059,33 @@ function kb_ensure_back(?array $rows): ?array
        نیفتد. */
     $scope = kb_page_scope($rows);
     $backData = $scope === 'ad' ? 'nav:back:ad' : 'nav:back';
+
+    /* پنل مدیریت: پایین هر صفحه دقیقاً یک ردیف بازگشت با دو دکمه —
+       یکی مستقیم به خانهٔ پنل مدیریت، یکی دقیقاً یک قدم عقب.
+       دکمه‌های بازگشتِ خودِ صفحه (ad:home / nav:back / 🔙 / « ) جمع می‌شوند
+       تا صفحه سه‌چهار دکمهٔ بازگشت هم‌زمان نداشته باشد. */
+    if ($scope === 'ad' && empty($GLOBALS['panel_kb_locked'])) {
+        $kept = [];
+        foreach ($rows as $row) {
+            $cleanRow = [];
+            foreach ($row as $button) {
+                $data = (string) ($button['callback_data'] ?? '');
+                $label = trim((string) ($button['text'] ?? ''));
+                $isBack = in_array($data, ['ad:home', 'nav:back', 'nav:back:ad', 'ad:root'], true)
+                    || preg_match('/^[«↩🔙]/u', $label) === 1;
+                if ($isBack) {
+                    continue;
+                }
+                $cleanRow[] = $button;
+            }
+            if ($cleanRow !== []) {
+                $kept[] = $cleanRow;
+            }
+        }
+        $kept[] = [btn('🏠 منوی مدیریت', 'ad:root', null, UI_BLUE),
+                   btn('⬅️ بازگشت به عقب', 'nav:back:ad', null, UI_BLUE)];
+        return $kept;
+    }
 
     /* هر دکمه‌ای که به «خانه» می‌رفت، حالا فقط یک قدم عقب می‌رود */
     foreach ($rows as $rowIndex => $row) {
