@@ -2734,11 +2734,8 @@ function ui_reply_rows(array $inlineRows): array
 function ui_reply_markup(array $inlineRows, string $placeholder = ''): array
 {
     $rows = ui_reply_rows($inlineRows);
-    /* ردیف آخر: بستن کیبورد. کاربر می‌تواند کیبورد را جمع کند و بعد
-       از دکمهٔ «⌨️ باز کردن منو» یا /start برگرداند. */
-    if ($rows !== []) {
-        $rows[] = [['text' => UI_CLOSE_KEYBOARD, 'style' => UI_BLUE]];
-    }
+    /* هیچ دکمهٔ اضافه‌ای برای «بستن» نمی‌گذاریم: تلگرام خودش با آیکون
+       کنار کادر نوشتن کیبورد را جمع می‌کند (is_persistent=false). */
     $markup = [
         'keyboard'          => $rows,
         'resize_keyboard'   => true,
@@ -2750,21 +2747,6 @@ function ui_reply_markup(array $inlineRows, string $placeholder = ''): array
         $markup['input_field_placeholder'] = mb_substr($placeholder, 0, 64);
     }
     return $markup;
-}
-
-/** برچسب دکمهٔ بستن کیبورد */
-const UI_CLOSE_KEYBOARD = '⌨️ بستن کیبورد';
-
-/** بستن کیبورد پایین + راه برگشت */
-function ui_hide_keyboard(int|string $chat, int $uid): void
-{
-    Tg::call('sendMessage', [
-        'chat_id'      => $chat,
-        'text'         => "⌨️ کیبورد جمع شد.\nبرای برگرداندن منو روی دکمهٔ زیر بزن.",
-        'parse_mode'   => 'HTML',
-        'reply_markup' => ['remove_keyboard' => true],
-    ]);
-    Tg::send($chat, '👇', [[btn('⌨️ باز کردن منو', 'kb:open', null, UI_BLUE)]]);
 }
 
 /**
@@ -16725,12 +16707,6 @@ function handle_callback_inner(array $cb): void
 
     Tg::answer_later($cbId);
 
-    /* ── باز کردن دوبارهٔ کیبورد پایین ─────────────────────────────────── */
-    if ($data === 'kb:open') {
-        show_home($chatId, $messageId, $uid);
-        return;
-    }
-
     /* ── منوی کاربر ───────────────────────────────────────────────────── */
     if ($data === 'home') {
         State::clear($uid);
@@ -18936,10 +18912,6 @@ function handle_message_inner(array $message): void
     /* ── کیبورد پایین ربات (v3.20.0) ─────────────────────────────────────
        متن هر دکمهٔ کیبورد به همان callback قبلی خودش وصل است؛ یعنی هیچ کارکردی
        عوض نشده و فقط جای دکمه از «شیشه داخل پیام» به «کیبورد پایین» رفته. */
-    if ($text !== '' && !str_starts_with($text, '/') && $text === UI_CLOSE_KEYBOARD) {
-        ui_hide_keyboard($chatId, $uid);
-        return;
-    }
     if ($text !== '' && !str_starts_with($text, '/')) {
         $menuData = ui_text_to_data($uid, $text);
         if ($menuData !== '') {
