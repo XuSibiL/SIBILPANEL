@@ -220,5 +220,43 @@ $lastTx = DB::one("SELECT * FROM wallet_tx WHERE tg_id=? AND kind='unlimited-hou
     [$uid]);
 okha($lastTx !== null && (int) $lastTx['amount'] === -1250, 'wallet ledger records only the remainder');
 
+echo "\n== v3.23.2: panel rent is billed separately from the per-user rate ==\n";
+$rentPanelId = ha_panel($uid, 'rent991', 90);
+DB::exec('UPDATE panels SET pg_panel_id=?, panel_admin_id=1, hourly_price=?, prepaid_left=0 WHERE id=?',
+    [$pgId, 30, $rentPanelId]);
+$rentPanel = DB::one('SELECT * FROM panels WHERE id=?', [$rentPanelId]);
+$rw = hourly_window_start(now_ts()) - 10800;
+hourly_seen_mark($rentPanelId, 51, 'rent-a', $rw, $rw + 60);
+hourly_seen_mark($rentPanelId, 52, 'rent-b', $rw, $rw + 90);
+$rentUsers = static fn(string $admin): array => [
+    ['id' => 51, 'username' => 'rent-a', 'status' => 'active', 'expire' => 0,
+        'data_limit' => 0, 'used_traffic' => 0, 'hwid_count' => 1],
+    ['id' => 52, 'username' => 'rent-b', 'status' => 'active', 'expire' => 0,
+        'data_limit' => 0, 'used_traffic' => 0, 'hwid_count' => 1],
+];
+$balanceBefore = balance_of($uid);
+$r1 = hourly_close_window($rentPanel, $rw, $rw + 3700, $rentUsers);
+okha(($r1['state'] ?? '') === 'settled', 'rent window settled');
+okha((int) $r1['rent_amount'] === 30, 'panel rent of 30 toman is charged once');
+okha((int) $r1['amount'] === 210, 'amount = 2 users x 90 + 30 rent');
+okha(balance_of($uid) === $balanceBefore - 210, 'wallet paid rate plus rent exactly once');
+okha((int) DB::val('SELECT rent_amount FROM unlimited_hour_settlements WHERE id=?',
+    [(int) $r1['settlement_id']], -1) === 30, 'settlement records the rent line');
+
+echo "\n== v3.23.2: rent alone still bills an idle panel ==\n";
+$rw2 = $rw + 3600;
+$idleUsers = static fn(string $admin): array => [];
+$balanceBefore = balance_of($uid);
+$r2 = hourly_close_window($rentPanel, $rw2, $rw2 + 3700, $idleUsers);
+okha((int) $r2['amount'] === 30, 'idle hour charges only the panel rent');
+okha(balance_of($uid) === $balanceBefore - 30, 'idle hour debits exactly the rent');
+set_put('unlimited_rent_mode', 'online');
+$rw3 = $rw + 7200;
+$balanceBefore = balance_of($uid);
+$r3 = hourly_close_window($rentPanel, $rw3, $rw3 + 3700, $idleUsers);
+okha((int) $r3['amount'] === 0, 'rent_mode=online skips rent when nobody was online');
+okha(balance_of($uid) === $balanceBefore, 'rent_mode=online leaves the wallet untouched');
+set_put('unlimited_rent_mode', 'always');
+
 echo "\n$pass passed, $fail failed\n";
 exit($fail === 0 ? 0 : 1);
