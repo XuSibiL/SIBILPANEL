@@ -99,12 +99,12 @@ function buy_categories_kb(): array
 function screen_buy(int|string $chat, ?int $messageId, int $uid): void
 {
     if (!set_bool('sales_open', true)) {
-        Tg::show($chat, $messageId, '⛔️ فروش موقتاً بسته است.', home_kb($uid));
+        ui_show($chat, $messageId, '⛔️ فروش موقتاً بسته است.', home_kb($uid));
         return;
     }
     $rows = buy_categories_kb();
     if (count($rows) === 1) {
-        Tg::show($chat, $messageId,
+        ui_show($chat, $messageId,
             "😕 هنوز محصولی برای فروش نیست.\nکمی بعد سر بزنید.", home_kb($uid));
         return;
     }
@@ -128,7 +128,7 @@ function screen_buy_category(int|string $chat, ?int $messageId, int $categoryId)
     }
     $cat = $categoryId ? cat_get($categoryId) : null;
     if ($categoryId && ($cat === null || (int) $cat['active'] !== 1)) {
-        Tg::show($chat, $messageId, 'این دسته فعلاً بسته است.',
+        ui_show($chat, $messageId, 'این دسته فعلاً بسته است.',
             [[btn('« بازگشت', 'menu:buy', null, 'danger')]]);
         return;
     }
@@ -139,7 +139,7 @@ function screen_buy_category(int|string $chat, ?int $messageId, int $categoryId)
             'buy:p:' . $product['id'])];
     }
     if (!$rows) {
-        Tg::show($chat, $messageId,
+        ui_show($chat, $messageId,
             (cat_label($cat) ?? '🗂') . "\n\n"
             . 'این دسته هنوز محصولی ندارد؛ به‌زودی اضافه می‌شود.',
             [[btn('« دسته‌های دیگر', 'menu:buy', null, 'danger')]]);
@@ -231,7 +231,7 @@ function screen_product(int|string $chat, ?int $messageId, int $productId): void
 {
     $product = product_get($productId);
     if ($product === null || (int) $product['active'] !== 1) {
-        Tg::show($chat, $messageId, 'این محصول موجود نیست.',
+        ui_show($chat, $messageId, 'این محصول موجود نیست.',
             [[btn('« بازگشت', 'menu:buy', null, 'danger')]]);
         return;
     }
@@ -243,7 +243,7 @@ function screen_product(int|string $chat, ?int $messageId, int $productId): void
         $rows[] = [btn('🔢 قیمت دقیق', 'buy:exact:' . $productId)];
     }
     $rows[] = [btn('« بازگشت', 'buy:cat:' . (int) ($product['category_id'] ?? 0), null, 'danger')];
-    Tg::show($chat, $messageId, product_detail_text($product), $rows);
+    ui_show($chat, $messageId, product_detail_text($product), $rows);
 }
 
 /** ثانیه‌های باقی‌مانده تا بسته‌شدن فاکتور (۰ = بسته شده) */
@@ -456,7 +456,7 @@ function screen_card_payment(int|string $chat, ?int $messageId, int $uid, array 
     if ($fresh === null || order_cancel_if_payment_expired($fresh)
         || (string) $fresh['status'] !== 'pending') {
         State::clear($uid);
-        Tg::show($chat, $messageId, '⌛️ <b>مهلت این فاکتور تمام شده</b>' . "\n\n"
+        ui_show($chat, $messageId, '⌛️ <b>مهلت این فاکتور تمام شده</b>' . "\n\n"
             . 'این فاکتور دیگر برای پرداخت باز نیست. یک سفارش تازه بسازید.',
             [[btn('« خانه', 'home', null, 'danger')]]);
         return;
@@ -464,31 +464,31 @@ function screen_card_payment(int|string $chat, ?int $messageId, int $uid, array 
     $order = $fresh;
     $card = set_get('card_number');
     if ($card === '') {
-        Tg::show($chat, $messageId,
+        ui_show($chat, $messageId,
             'شمارهٔ کارت هنوز تنظیم نشده؛ با پشتیبانی تماس بگیرید.',
             [[btn('« بازگشت', 'home', null, 'danger')]]);
         return;
     }
     $toman = (int) $order['payable'];
     if ($toman < gw_min('card') || $toman > gw_max('card')) {
-        Tg::show($chat, $messageId, '❌ مبلغ خارج از بازهٔ کارت‌به‌کارت است ('
+        ui_show($chat, $messageId, '❌ مبلغ خارج از بازهٔ کارت‌به‌کارت است ('
             . money(gw_min('card')) . ' تا ' . money(gw_max('card')) . ').',
             [[btn('« بازگشت', 'inv:gw:' . (int) $order['id'], null, 'danger')]]);
         return;
     }
     if (!gw_daily_allowed('card', $toman)) {
-        Tg::show($chat, $messageId, '❌ سقف تراکنشِ تأییدشدهٔ امروز برای کارت‌به‌کارت پر شده است.',
+        ui_show($chat, $messageId, '❌ سقف تراکنشِ تأییدشدهٔ امروز برای کارت‌به‌کارت پر شده است.',
             [[btn('« بازگشت', 'inv:gw:' . (int) $order['id'], null, 'danger')]]);
         return;
     }
     /* ── گارد KYC: سقف واریز و کارت احرازشده، پیش از ورود به پرداخت ── */
     $kycBlock = kyc_guard($uid, $toman, (int) $order['id']);
     if ($kycBlock !== null) {
-        Tg::show($chat, $messageId, $kycBlock['text'], $kycBlock['kb']);
+        ui_show($chat, $messageId, $kycBlock['text'], $kycBlock['kb']);
         return;
     }
     State::set($uid, 'receipt', ['order_id' => (int) $order['id']]);
-    Tg::show($chat, $messageId,
+    ui_show($chat, $messageId,
         "💳 <b>کارت به کارت</b>\n\n"
         . 'مبلغ: <b>' . money($toman) . '</b>' . "\n"
         . 'شماره کارت: <code>' . e($card) . "</code>\n"
@@ -508,13 +508,13 @@ function screen_unlimited_initial_users(int|string $chat, ?int $messageId, int $
 {
     $product = product_get($productId);
     if ($product === null || (int) $product['active'] !== 1 || !product_is_unlimited($product)) {
-        Tg::show($chat, $messageId, 'این محصول نامحدود و فعال نیست.',
+        ui_show($chat, $messageId, 'این محصول نامحدود و فعال نیست.',
             [[btn('« بازگشت', 'menu:buy', null, 'danger')]]);
         return;
     }
     $hourly = product_is_hourly_unlimited($product);
     State::set($uid, 'unlimited_initial_users', ['product' => $productId]);
-    Tg::show($chat, $messageId,
+    ui_show($chat, $messageId,
         '👥 <b>تعداد کاربر دلخواه</b>' . "\n\n"
         . 'تعداد کاربر موردنیاز را فقط به‌صورت عدد بفرستید.' . "\n"
         . 'حداقل مجاز: <b>' . fa_digits(unlimited_min_users($product)) . '</b> کاربر' . "\n"
@@ -535,12 +535,12 @@ function start_panel_order(int $uid, int|string $chat, ?int $messageId, int $pro
 {
     $product = product_get($productId);
     if ($product === null || (int) $product['active'] !== 1) {
-        Tg::show($chat, $messageId, 'این محصول موجود نیست.',
+        ui_show($chat, $messageId, 'این محصول موجود نیست.',
             [[btn('« بازگشت', 'menu:buy', null, 'danger')]]);
         return;
     }
     if (slots_available($uid) < (int) $product['slots_needed']) {
-        Tg::show($chat, $messageId,
+        ui_show($chat, $messageId,
             '🧩 اسلات آزاد کافی ندارید.' . "\n" . 'از «🧩 اسلات‌ها» اسلات بخر.',
             [[btn('🧩 اسلات‌ها', 'menu:slots', null, 'success')],
              [btn('« بازگشت', 'menu:buy', null, 'danger')]]);
@@ -548,7 +548,7 @@ function start_panel_order(int $uid, int|string $chat, ?int $messageId, int $pro
     }
     $minBalance = (int) $product['min_balance'];
     if ($minBalance > 0 && balance_of($uid) < $minBalance) {
-        Tg::show($chat, $messageId,
+        ui_show($chat, $messageId,
             '💰 <b>حداقل موجودی لازم</b>' . "\n\n"
             . 'برای این محصول باید حداقل <b>' . money($minBalance) . '</b> موجودی داشته باشید.'
             . "\n" . 'موجودی فعلی: ' . money(balance_of($uid)) . "\n\n"
@@ -560,7 +560,7 @@ function start_panel_order(int $uid, int|string $chat, ?int $messageId, int $pro
     if (product_is_unlimited($product)) {
         [$valid, $why] = unlimited_user_count_check($product, $unlimitedUsers);
         if (!$valid) {
-            Tg::show($chat, $messageId, '❌ ' . $why,
+            ui_show($chat, $messageId, '❌ ' . $why,
                 [[btn('👥 ورود تعداد کاربر', 'buy:users:' . $productId, null, 'success')],
                  [btn('« بازگشت', 'buy:p:' . $productId, null, 'danger')]]);
             return;
@@ -590,7 +590,7 @@ function start_panel_order(int $uid, int|string $chat, ?int $messageId, int $pro
             $breakdown .= '💵 ' . fa_digits($unlimitedUsers) . ' × '
                 . money(unlimited_user_price($product)) . ' = <b>' . money($price) . "</b>\n";
         }
-        Tg::show($chat, $messageId,
+        ui_show($chat, $messageId,
             invoice_text($order, 'خرید پنل نامحدود', $breakdown
                 . '👤 نام کاربری پنل: <code>' . e($username) . '</code>'),
             invoice_kb($order, $uid));
@@ -603,7 +603,7 @@ function start_panel_order(int $uid, int|string $chat, ?int $messageId, int $pro
         ['product' => $productId, 'panel_username' => $username,
          'setup_fee' => $setupFee, 'prepaid' => $prepaid,
          'prepaid_hours' => prepaid_hours()], $personal);
-    Tg::show($chat, $messageId,
+    ui_show($chat, $messageId,
         invoice_text($order, 'خرید پنل', panel_order_breakdown($product, $setupFee, $prepaid)
             . '📦 ' . e((string) $product['name'])
             . "\n" . '👤 نام کاربری پنل: <code>' . e($username) . '</code>'),
@@ -616,7 +616,7 @@ function start_trial_order(int $uid, int|string $chat, ?int $messageId, int $pro
 {
     $product = product_get($productId);
     if (!trial_product_allowed($product)) {
-        Tg::show($chat, $messageId, 'این محصول برای سرویس تست در دسترس نیست.',
+        ui_show($chat, $messageId, 'این محصول برای سرویس تست در دسترس نیست.',
             [[btn('« تست پنل', 'menu:trial', null, 'danger')]]);
         return;
     }
@@ -629,7 +629,7 @@ function start_trial_order(int $uid, int|string $chat, ?int $messageId, int $pro
     if (empty($reservation['ok'])) {
         $limit = max(1, (int) ($reservation['limit'] ?? trial_quota_limit()));
         $used = max(0, (int) ($reservation['used'] ?? trial_used($uid)));
-        Tg::show($chat, $messageId,
+        ui_show($chat, $messageId,
             '🎟 <b>سهمیهٔ تستت تمام شده است</b>' . "\n\n"
             . 'سهمیهٔ ثبت‌شده: <b>' . fa_digits($used) . ' از ' . fa_digits($limit) . "</b>\n"
             . 'برای پنل کامل «🛒 خرید پنل» را بزنید.',
@@ -639,12 +639,12 @@ function start_trial_order(int $uid, int|string $chat, ?int $messageId, int $pro
     }
     $order = $reservation['order'] ?? [];
     if ($order === []) {
-        Tg::show($chat, $messageId, '❌ رزرو سهمیهٔ تست انجام نشد؛ دوباره تلاش کنید.',
+        ui_show($chat, $messageId, '❌ رزرو سهمیهٔ تست انجام نشد؛ دوباره تلاش کنید.',
             [[btn('« تست پنل', 'menu:trial', null, 'danger')]]);
         return;
     }
     if ($price > 0) {
-        Tg::show($chat, $messageId,
+        ui_show($chat, $messageId,
             invoice_text($order, 'پنل تست', $product['emoji'] . ' ' . e((string) $product['name'])
                 . "\n" . '👤 نام کاربری پنل: <code>' . e($username) . '</code>'),
             invoice_kb($order, $uid));
@@ -657,7 +657,7 @@ function start_trial_order(int $uid, int|string $chat, ?int $messageId, int $pro
         [$settled, $note] = [false, 'ساخت پنل تست انجام نشد: ' . $ex->getMessage()];
     }
     if (!$settled) {
-        Tg::show($chat, $messageId,
+        ui_show($chat, $messageId,
             "❌ <b>پنل تست ساخته نشد</b>\n\n" . e($note) . "\n\n"
             . '<i>مبلغی از کیف پولتان کم نشد.</i>',
             [[btn('🔁 تلاش دوباره', 'trial:go:' . $productId, null, 'success')],
@@ -665,7 +665,7 @@ function start_trial_order(int $uid, int|string $chat, ?int $messageId, int $pro
              [btn('« بازگشت', 'menu:trial', null, 'danger')]]);
         return;
     }
-    Tg::show($chat, $messageId, $note,
+    ui_show($chat, $messageId, $note,
         [[btn('📦 پنل‌های من', 'menu:panels', null, 'success')],
          [btn('🛒 خرید پنل', 'menu:buy')],
          [btn('« بازگشت', 'home', null, 'danger')]]);
@@ -677,7 +677,7 @@ function screen_gateways(int|string $chat, ?int $messageId, array $order, ?strin
     $fresh = order_get((int) ($order['id'] ?? 0));
     if ($fresh === null || order_cancel_if_payment_expired($fresh)
         || (string) $fresh['status'] !== 'pending') {
-        Tg::show($chat, $messageId, '⌛️ <b>مهلت پرداخت تمام شد</b>' . "\n\n"
+        ui_show($chat, $messageId, '⌛️ <b>مهلت پرداخت تمام شد</b>' . "\n\n"
             . 'این فاکتور دیگر برای پرداخت باز نیست. یک سفارش تازه بسازید.',
             [[btn('🛒 خرید پنل', 'menu:buy', null, 'success')],
              [btn('« خانه', 'home', null, 'danger')]]);
@@ -712,7 +712,7 @@ function screen_gateways(int|string $chat, ?int $messageId, array $order, ?strin
     /* Public Mirza uses this exact final row; kb_ensure_back recognizes the
        invoice-back callback and never appends a generic second back row. */
     $rows[] = [btn('❌ بستن لیست', 'inv:back:' . $order['id'], null, 'danger')];
-    Tg::show($chat, $messageId, $text, $rows);
+    ui_show($chat, $messageId, $text, $rows);
 }
 
 /**
@@ -814,7 +814,7 @@ function show_support(int|string $chat, ?int $messageId, int $uid): void
     $handle = support_username();
     if ($handle === '') {
         /* تا وقتی مدیر هندل پشتیبانی را تنظیم نکرده، هیچ لینکی جعل نمی‌شود */
-        Tg::show($chat, $messageId,
+        ui_show($chat, $messageId,
             "☎️ <b>پشتیبانی</b>\n\n"
             . 'هنوز آدرس پشتیبانی تنظیم نشده است. لطفاً بعداً تلاش کنید.',
             [[btn('« بازگشت', 'nav:back', null, 'danger')]]);
@@ -828,7 +828,7 @@ function show_support(int|string $chat, ?int $messageId, int $uid): void
         $rows[] = [btn('📢 کانال رسمی', null, $channel, 'primary')];
     }
     $rows[] = [btn('« بازگشت', 'nav:back', null, 'danger')];
-    Tg::show($chat, $messageId,
+    ui_show($chat, $messageId,
         "☎️ <b>پشتیبانی</b>\n\n"
         . 'برای ارتباط مستقیم با پشتیبانی روی دکمهٔ زیر بزنید؛ چت خصوصی باز می‌شود.' . "\n"
         . 'کاربر: <b>' . e($user) . "</b>"
@@ -902,7 +902,7 @@ function screen_wallet(int|string $chat, ?int $messageId, int $uid): void
     $text = wallet_account_text($uid) . $body . "\n"
         . '📆 ' . fa_date_only(now_ts()) . ' → ⏰ ' . fa_time_only(now_ts());
     $p = [$min, $min * 2, $min * 5, $min * 10];
-    Tg::show($chat, $messageId, $text, [
+    ui_show($chat, $messageId, $text, [
         [btn('+ ' . money($p[0]), 'wallet:amt:' . $p[0], null, 'success'),
          btn('+ ' . money($p[1]), 'wallet:amt:' . $p[1], null, 'success')],
         [btn('+ ' . money($p[2]), 'wallet:amt:' . $p[2], null, 'success'),
@@ -967,7 +967,7 @@ function screen_slots(int|string $chat, ?int $messageId, int $uid): void
         $rows[] = [btn('🛍 خرید اسلات', 'slot:buy', null, 'success')];
     }
     $rows[] = [btn('🛒 خرید پنل', 'menu:buy'), btn('« بازگشت', 'home', null, 'danger')];
-    Tg::show($chat, $messageId, $text, $rows);
+    ui_show($chat, $messageId, $text, $rows);
 }
 
 /**
@@ -1152,7 +1152,7 @@ function trial_products_list(): array
 function screen_trial(int|string $chat, ?int $messageId, int $uid): void
 {
     if (!set_bool('trial_on', true)) {
-        Tg::show($chat, $messageId, '🧪 تست پنل فعلاً بسته است.',
+        ui_show($chat, $messageId, '🧪 تست پنل فعلاً بسته است.',
             [[btn('« بازگشت', 'home', null, 'danger')]]);
         return;
     }
@@ -1172,13 +1172,13 @@ function screen_trial(int|string $chat, ?int $messageId, int $uid): void
             : fa_digits($used) . ' از ' . fa_digits($limit)) . "\n\n";
     if (!$isManager && $used >= $limit) {
         $text .= 'سهمیهٔ تستت تمام شده. برای پنل کامل «🛒 خرید پنل» را بزنید.';
-        Tg::show($chat, $messageId, $text,
+        ui_show($chat, $messageId, $text,
             [[btn('🛒 خرید پنل', 'menu:buy', null, 'success')],
              [btn('« بازگشت', 'home', null, 'danger')]]);
         return;
     }
     if (DB::one('SELECT id FROM pg_panels WHERE active=1 LIMIT 1') === null) {
-        Tg::show($chat, $messageId,
+        ui_show($chat, $messageId,
             "🧪 <b>تست پنل</b>\n\n"
             . "اکنون هیچ پنل پاسارگاردی به ربات وصل نیست، پس پنل تست هم ساخته نمی‌شود.\n\n"
             . '<i>مدیر ربات باید اول از «🔌 پنل‌ها» پنل را با کلید API وصل کند.</i>',
@@ -1197,7 +1197,7 @@ function screen_trial(int|string $chat, ?int $messageId, int $uid): void
         $text .= "\n\n<i>اکنون محصول فعالی برای تست نیست.</i>";
     }
     $rows[] = [btn('« بازگشت', 'home', null, 'danger')];
-    Tg::show($chat, $messageId, $text, $rows);
+    ui_show($chat, $messageId, $text, $rows);
 }
 
 /** کارت کوچک پنل تست با دکمهٔ «دریافت تست» */
@@ -1205,7 +1205,7 @@ function screen_trial_product(int|string $chat, ?int $messageId, int $uid, int $
 {
     $product = product_get($productId);
     if (!trial_product_allowed($product)) {
-        Tg::show($chat, $messageId, 'این محصول برای سرویس تست در دسترس نیست.',
+        ui_show($chat, $messageId, 'این محصول برای سرویس تست در دسترس نیست.',
             [[btn('« تست پنل', 'menu:trial', null, 'danger')]]);
         return;
     }
@@ -1219,7 +1219,7 @@ function screen_trial_product(int|string $chat, ?int $messageId, int $uid, int $
         . '👥 تعداد کاربر: <b>۱</b>' . "\n"
         . '💵 هزینه: ' . ($price > 0 ? money($price) : '<b>رایگان</b>') . "\n\n"
         . '<i>بعد از پایان ' . fa_digits($hours) . ' ساعت، پنل تست خودکار پاک می‌شود.</i>';
-    Tg::show($chat, $messageId, $text, [
+    ui_show($chat, $messageId, $text, [
         [btn('🎁 دریافت تست', 'trial:go:' . $productId, null, 'success')],
         [btn('« بازگشت', 'menu:trial', null, 'danger')],
     ]);
@@ -1231,7 +1231,7 @@ function screen_username_choice(int|string $chat, ?int $messageId, int $productI
 {
     $product = product_get($productId);
     if ($mode === 'trial' && !trial_product_allowed($product)) {
-        Tg::show($chat, $messageId, 'این محصول برای سرویس تست در دسترس نیست.',
+        ui_show($chat, $messageId, 'این محصول برای سرویس تست در دسترس نیست.',
             [[btn('« تست پنل', 'menu:trial', null, 'danger')]]);
         return;
     }
@@ -1247,7 +1247,7 @@ function screen_username_choice(int|string $chat, ?int $messageId, int $productI
         . 'نام کاربری پنل را چطور انتخاب می‌کنید؟' . "\n"
         . '🎲 <b>رندوم</b>: ربات یک نام تصادفی می‌سازد.' . "\n"
         . '✍️ <b>دلخواه</b>: نام کاربری را خودتان می‌نویسید.';
-    Tg::show($chat, $messageId, $text, [
+    ui_show($chat, $messageId, $text, [
         [btn('🎲 نام کاربر رندوم', 'uname:' . $mode . ':' . $productId . ':rand' . $suffix,
             null, 'success')],
         [btn('✍️ نام کاربر دلخواه', 'uname:' . $mode . ':' . $productId . ':custom' . $suffix)],
@@ -1297,7 +1297,7 @@ function order_track_card(int|string $chat, ?int $messageId, array $order): void
     if ((string) $order['status'] === 'review') {
         $text .= "\n" . '📷 رسیدت رسیده و در انتظار تأیید مدیر است.' . "\n";
     }
-    Tg::show($chat, $messageId, $text,
+    ui_show($chat, $messageId, $text,
         [[btn('🧾 سفارش‌های من', 'menu:orders', null, 'success')],
          [btn('« خانه', 'home', null, 'danger')]]);
 }
@@ -1316,7 +1316,7 @@ function receipt_find_card(int|string $chat, ?int $messageId, string $code, int 
         $order = $receipt !== null ? order_get((int) $receipt['order_id']) : null;
     }
     if ($receipt === null || $order === null) {
-        Tg::show($chat, $messageId,
+        ui_show($chat, $messageId,
             '🔎 رسیدی با کد <code>' . e($code) . "</code> پیدا نشد.\n"
             . '<i>همان کد پیگیری سفارش را بفرستید.</i>',
             [[btn('🔎 جستجوی دیگر', 'ad:rsearch', null, 'success')],
@@ -1329,7 +1329,7 @@ function receipt_find_card(int|string $chat, ?int $messageId, string $code, int 
     $kb = $state === 'pending' ? receipt_card_kb((int) $receipt['id']) : [];
     $kb[] = [btn('🔎 جستجوی دیگر', 'ad:rsearch', null, 'success')];
     $kb[] = [btn('« رسیدها', 'ad:receipts', null, 'danger')];
-    Tg::show($chat, $messageId,
+    ui_show($chat, $messageId,
         receipt_card_text($receipt, $order, $state, '👤 دیدن کارت: <code>' . $adminId . '</code>'),
         $kb);
 }
@@ -1342,7 +1342,7 @@ function panel_find_card(int|string $chat, ?int $messageId, string $username): v
     $panel = DB::one("SELECT * FROM panels WHERE panel_username=? AND status<>'deleted' "
         . 'ORDER BY id DESC LIMIT 1', [$username]);
     if ($panel === null) {
-        Tg::show($chat, $messageId,
+        ui_show($chat, $messageId,
             '🔎 پنلی با نام کاربری <code>' . e($username) . "</code> پیدا نشد.",
             [[btn('🔎 جستجوی دیگر', 'ad:psearch', null, 'success')],
              [btn('« پنل‌ها', 'ad:panels', null, 'danger')]]);
@@ -1362,7 +1362,7 @@ function panel_find_card(int|string $chat, ?int $messageId, string $username): v
     } else {
         $text .= "\n" . '<i>مبالغ مصرفی در سطح عملیات نمایش داده نمی‌شود.</i>';
     }
-    Tg::show($chat, $messageId, $text,
+    ui_show($chat, $messageId, $text,
         [[btn('👤 کارت کاربر', 'ad:u:' . (int) $panel['tg_id'], null, 'success')],
          [btn('🔎 جستجوی دیگر', 'ad:psearch', null, 'primary')],
          [btn('« پنل‌ها', 'ad:panels', null, 'danger')]]);
@@ -1372,7 +1372,7 @@ function screen_my_orders(int|string $chat, ?int $messageId, int $uid): void
 {
     $orders = DB::all('SELECT * FROM orders WHERE tg_id=? ORDER BY id DESC LIMIT 10', [$uid]);
     if (!$orders) {
-        Tg::show($chat, $messageId, "🧾 هنوز سفارشی ندارید.
+        ui_show($chat, $messageId, "🧾 هنوز سفارشی ندارید.
 
 از «🛒 خرید پنل» شروع کنید.",
             [[btn('🛒 خرید پنل', 'menu:buy', null, 'primary')],
@@ -1393,7 +1393,7 @@ function screen_my_orders(int|string $chat, ?int $messageId, int $uid): void
             . fa_ts((int) $order['created_at']) . "
 ";
     }
-    Tg::show($chat, $messageId, $text,
+    ui_show($chat, $messageId, $text,
         [[btn('🛒 خرید پنل', 'menu:buy', null, 'primary')],
          [btn('« خانه', 'home', null, 'danger')]]);
 }
@@ -1440,7 +1440,7 @@ function screen_panels(int|string $chat, ?int $messageId, int $uid): void
         }
     }
     if (!$panels) {
-        Tg::show($chat, $messageId,
+        ui_show($chat, $messageId,
             "📦 هنوز پنلی ندارید.\n\nاز «🛒 خرید پنل» یکی بساز.",
             [[btn('🛒 خرید پنل', 'menu:buy', null, 'success')],
              [btn('➕ خرید اسلات', 'slot:buy')],
@@ -1480,7 +1480,7 @@ function screen_panels(int|string $chat, ?int $messageId, int $uid): void
         $rows[] = [btn('➕ خرید اسلات · ' . money($slotPrice), 'slot:buy', null, 'success')];
     }
     $rows[] = [btn('« بازگشت', 'home', null, 'danger')];
-    Tg::show($chat, $messageId, $text, $rows);
+    ui_show($chat, $messageId, $text, $rows);
 }
 
 /* ── پنل فروخته‌شده: اطلاعات زنده از خود PasarGuard ──────────────────────── */
@@ -1577,7 +1577,7 @@ function screen_panel_detail(int|string $chat, ?int $messageId, int $panelId): v
 {
     $panel = DB::one('SELECT * FROM panels WHERE id=?', [$panelId]);
     if ($panel === null) {
-        Tg::show($chat, $messageId, 'پنل پیدا نشد.',
+        ui_show($chat, $messageId, 'پنل پیدا نشد.',
             [[btn('« پنل‌های من', 'menu:panels', null, 'danger')]]);
         return;
     }
@@ -1715,7 +1715,7 @@ function screen_panel_detail(int|string $chat, ?int $messageId, int $panelId): v
         $rows[] = [btn('🗑 حذف پنل', 'pn:' . $panelId . ':del', null, 'danger')];
     }
     $rows[] = [btn('« بازگشت', 'menu:panels', null, 'danger')];
-    Tg::show($chat, $messageId, $text, $rows);
+    ui_show($chat, $messageId, $text, $rows);
 }
 
 /**
@@ -1858,7 +1858,7 @@ function screen_panel_password(int|string $chat, ?int $messageId, int $panelId):
     if ($panel === null) {
         return;
     }
-    Tg::show($chat, $messageId,
+    ui_show($chat, $messageId,
         "🔑 <b>تغییر رمز پنل</b>\n\n"
         . 'کاربری: <code>' . e((string) $panel['panel_username']) . "</code>\n\n"
         . 'رمز جدید چطور ساخته شود؟' . "\n"
@@ -1875,7 +1875,7 @@ function screen_panel_security(int|string $chat, ?int $messageId, int $panelId):
         return;
     }
     if (panel_is_unlimited($panel)) {
-        Tg::show($chat, $messageId,
+        ui_show($chat, $messageId,
             "♾️ <b>مدیریت دستگاه</b>\n\n"
             . 'برای پنل نامحدود، محدودیت دستگاه و اعتبار فقط از نقش پاسارگارد اعمال می‌شود. '
             . 'ربات بررسی یا محدودسازی دستگاه انجام نمی‌دهد.',
@@ -1927,7 +1927,7 @@ function screen_panel_security(int|string $chat, ?int $messageId, int $panelId):
     }
     $rows[] = [btn('🔄 بررسی دوباره', 'pn:' . $panelId . ':sec'),
                btn('« پنل', 'pn:' . $panelId, null, 'danger')];
-    Tg::show($chat, $messageId, $text, $rows);
+    ui_show($chat, $messageId, $text, $rows);
 }
 
 /** خروج همهٔ دستگاه‌های کاربران این پنل (reset HWID) */

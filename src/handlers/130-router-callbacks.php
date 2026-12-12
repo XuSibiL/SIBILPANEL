@@ -60,12 +60,13 @@ function handle_callback_inner(array $cb): void
         $scope = str_ends_with($data, ':ad') ? 'ad' : 'user';
         /* مقصد بازگشت را همین‌جا حساب می‌کنیم: از صفحه‌های «کار» رد می‌شود و
            بین بخش‌ها (تست/خرید/پنل‌ها) نمی‌پرد — جزئیات در nav_back_target() */
+        /* آیا پیش از این «بازگشت» چیزی در تاریخچهٔ پنل مدیریت بود؟ */
+        $hadAdPages = $scope === 'ad' && nav_state($uid)['ad'] !== [];
         $prev = nav_back_target($uid, $scope);
         if ($prev === '') {
-            /* پشتهٔ همین بخش خالی است: به خانهٔ همان بخش برمی‌گردیم، نه به
-               خانهٔ بخش دیگر (بازگشت از پنل مدیریت نباید کاربر را به
-               صفحهٔ خرید/پرداخت ببرد). */
-            if ($scope === 'ad') {
+            if ($scope === 'ad' && $hadAdPages) {
+                /* از یک صفحهٔ داخلی پنل مدیریت برگشتیم: یک قدم عقب‌تر همان
+                   خانهٔ پنل مدیریت است. */
                 $GLOBALS['panel_nav_skip'] = true;
                 try {
                     handle_callback_inner(['id' => $cbId, 'from' => $cb['from'] ?? ['id' => $uid],
@@ -76,6 +77,9 @@ function handle_callback_inner(array $cb): void
                 }
                 return;
             }
+            /* v3.21.0: از خانهٔ پنل مدیریت، «بازگشت» به منوی کاربری می‌رود.
+               قبلاً همین‌جا دوباره ad:home اجرا می‌شد و کاربر در حلقهٔ
+               پنل مدیریت گیر می‌کرد. */
             show_home($chatId, $messageId, $uid);
             return;
         }

@@ -89,7 +89,24 @@ oku(count($sent) === 1, 'home screen sent exactly one message');
 $markup = $sent[0][1]['reply_markup'] ?? [];
 oku(isset($markup['keyboard']) && !isset($markup['inline_keyboard']),
     'home screen carries a reply keyboard, not glass buttons');
-oku(($markup['is_persistent'] ?? false) === true, 'keyboard stays visible');
+oku(($markup['is_persistent'] ?? true) === false, 'keyboard can be collapsed (not sticky)');
+$flat = [];
+foreach ($markup['keyboard'] as $krow) {
+    foreach ($krow as $kbutton) {
+        $flat[] = (string) ($kbutton['text'] ?? '');
+    }
+}
+oku(!preg_grep('/بستن کیبورد|باز کردن منو/u', $flat),
+    'no extra close button is added (Telegram has its own toggle)');
+$styled = 0;
+foreach ($markup['keyboard'] as $krow) {
+    foreach ($krow as $kbutton) {
+        if (isset($kbutton['style'])) {
+            $styled++;
+        }
+    }
+}
+oku($styled >= 3, 'keyboard buttons carry colors (shown for Premium users)');
 oku(($markup['resize_keyboard'] ?? false) === true, 'keyboard is compact');
 oku(count($markup['keyboard']) >= 3, 'keyboard has the menu rows');
 
@@ -156,10 +173,75 @@ oku(count($plain) === 1, 'classic message sent instead');
 oku(isset($plain[0][1]['reply_markup']['inline_keyboard']), 'classic message keeps its glass buttons');
 set_put('ui_rich_buttons', '1');
 
+
+echo "\n== admin back always reaches the user panel ==\n";
+DB::exec('DELETE FROM nav_stack WHERE uid=?', [$owner]);
+Tg::$outbox = [];
+handle_callback_inner(['id' => '', 'from' => ['id' => $owner, 'first_name' => 'm'],
+    'message' => ['chat' => ['id' => $owner, 'type' => 'private'], 'message_id' => 0],
+    'data' => 'nav:back:ad']);
+$sent = ui_calls('sendMessage');
+$text = json_encode($sent, JSON_UNESCAPED_UNICODE) ?: '';
+oku(count($sent) >= 1, 'back from an empty admin history renders something');
+oku(!str_contains($text, 'پنل مدیریت ربات'), 'back no longer loops into the admin console');
+oku(str_contains($text, 'خوش آمدید') || str_contains($text, 'سلام'),
+    'back lands on the user panel');
+
+echo "\n== every user screen gets in-message buttons ==\n";
+set_put('ui_rich_buttons', '1');
+Tg::$outbox = [];
+screen_trial($owner, null, $owner);
+$rich = ui_calls('sendRichMessage');
+$plain = ui_calls('sendMessage');
+oku(count($rich) === 1 || count($plain) === 1, 'trial screen renders');
+$payload = $rich[0][1]['rich_message'] ?? [];
+$types = array_column($payload['blocks'] ?? [], 'type');
+oku(in_array('buttons', $types, true) || count($plain) === 1,
+    'trial screen uses in-message buttons (or falls back safely)');
+
+Tg::$outbox = [];
+screen_panels($owner, null, $owner);
+$rich = ui_calls('sendRichMessage');
+$plain = ui_calls('sendMessage');
+oku(count($rich) === 1 || count($plain) === 1, 'panels screen renders');
+
+echo "\n== HTML formatting survives the conversion ==\n";
+$blocks = ui_html_blocks("سلام <b>دنیا</b>\nخط دوم");
+oku(is_array($blocks) && count($blocks) === 2, 'two paragraphs built');
+oku(($blocks[0]['text'][1]['type'] ?? '') === 'bold', 'bold text is kept as a bold node');
+oku(($blocks[1]['text'] ?? '') === 'خط دوم', 'second line is plain text');
+oku(ui_html_blocks('<a href="https://x">لینک</a>') === null,
+    'unsupported markup falls back instead of guessing');
+oku(ui_rows_rich_safe([[copy_btn('کپی', '12345')]]) === false,
+    'copy buttons keep the classic keyboard');
+
+
+echo "\n== admin back walks one step: sub-page -> console -> user panel ==\n";
+DB::exec('DELETE FROM nav_stack WHERE uid=?', [$owner]);
+set_put('report_chat', '-1001234567890');
+Tg::$outbox = [];
+handle_callback_inner(['id' => '', 'from' => ['id' => $owner, 'first_name' => 'm'],
+    'message' => ['chat' => ['id' => $owner, 'type' => 'private'], 'message_id' => 0],
+    'data' => 'ad:panels']);
+Tg::$outbox = [];
+handle_callback_inner(['id' => '', 'from' => ['id' => $owner, 'first_name' => 'm'],
+    'message' => ['chat' => ['id' => $owner, 'type' => 'private'], 'message_id' => 0],
+    'data' => 'nav:back:ad']);
+$mid = json_encode(Tg::$outbox, JSON_UNESCAPED_UNICODE) ?: '';
+oku(str_contains($mid, 'پنل مدیریت ربات') || str_contains($mid, 'ادمین'),
+    'one step back from an admin sub-page returns to the admin console');
+Tg::$outbox = [];
+handle_callback_inner(['id' => '', 'from' => ['id' => $owner, 'first_name' => 'm'],
+    'message' => ['chat' => ['id' => $owner, 'type' => 'private'], 'message_id' => 0],
+    'data' => 'nav:back:ad']);
+$end = json_encode(Tg::$outbox, JSON_UNESCAPED_UNICODE) ?: '';
+oku(str_contains($end, 'خوش آمدید') || str_contains($end, 'سلام'),
+    'the next back leaves the admin panel for the user panel');
+
 echo "\n== nothing else broke ==\n";
 oku(function_exists('pdf_card'), 'PDF card engine still loaded');
 oku(function_exists('hourly_engine_tick'), 'hourly engine still loaded');
-oku(PANEL_VERSION === '3.20.0', 'version is 3.20.0');
+oku(PANEL_VERSION === '3.21.0', 'version is 3.21.0');
 
 echo "\n$pass passed, $fail failed\n";
 exit($fail === 0 ? 0 : 1);

@@ -12,6 +12,10 @@ require __DIR__ . '/../sibil.php';
 load_env();
 db_bootstrap();
 settings_bootstrap();
+/* v3.21.0: صفحه‌های کاربر دکمه‌ها را داخل پیام (rich) می‌فرستند. این تست‌ها
+   برچسب/قیمت/کالبک‌های همان دکمه‌ها را در حالت کلاسیک بررسی می‌کنند؛ هر دو مسیر
+   دقیقاً یک دکمه و یک callback دارند و مسیر rich در test_ui_menu_and_rich پوشش دارد. */
+set_put('ui_rich_buttons', '0');
 Tg::$dry = true;
 Tg::$outbox = [];
 

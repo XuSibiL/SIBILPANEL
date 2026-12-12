@@ -77,7 +77,15 @@ function ui_reply_rows(array $inlineRows): array
             if ($label === '') {
                 continue;
             }
-            $line[] = ['text' => $label];
+            $item = ['text' => $label];
+            /* رنگ دکمه‌های کیبورد پایین: تلگرام آن را فقط برای کاربر پریمیوم
+               نشان می‌دهد و برای بقیه همان دکمهٔ سفید/معمولی می‌ماند — دقیقاً
+               همان چیزی که خواسته شد. */
+            $style = (string) ($button['style'] ?? '');
+            if (in_array($style, [UI_BLUE, UI_RED, UI_GREEN], true)) {
+                $item['style'] = $style;
+            }
+            $line[] = $item;
         }
         if ($line !== []) {
             $rows[] = $line;
@@ -89,10 +97,15 @@ function ui_reply_rows(array $inlineRows): array
 /** @param array<int, array<int, array>> $inlineRows */
 function ui_reply_markup(array $inlineRows, string $placeholder = ''): array
 {
+    $rows = ui_reply_rows($inlineRows);
+    /* هیچ دکمهٔ اضافه‌ای برای «بستن» نمی‌گذاریم: تلگرام خودش با آیکون
+       کنار کادر نوشتن کیبورد را جمع می‌کند (is_persistent=false). */
     $markup = [
-        'keyboard'          => ui_reply_rows($inlineRows),
+        'keyboard'          => $rows,
         'resize_keyboard'   => true,
-        'is_persistent'     => true,
+        /* is_persistent=false یعنی کیبورد جمع‌شدنی است؛ با true تلگرام آن را
+           همیشه بالا نگه می‌داشت و همان ایراد «کیبورد پایین نمی‌رود» را داشت. */
+        'is_persistent'     => false,
     ];
     if ($placeholder !== '') {
         $markup['input_field_placeholder'] = mb_substr($placeholder, 0, 64);
@@ -172,6 +185,11 @@ function ui_text_to_data(int $uid, string $text): string
         if (isset($map[$key])) {
             return $map[$key];
         }
+    }
+    /* هر دکمه‌ای که «بازگشت/خانه/منو» دارد، در هر بخشی که هستیم، یک قدم
+       عقب می‌رود — همان چیزی که از «بازگشت» انتظار می‌رود. */
+    if (mb_strpos($key, 'بازگشت') !== false || $key === 'خانه' || $key === 'منو') {
+        return 'nav:back';
     }
     return '';
 }
@@ -282,4 +300,186 @@ function ui_rich_screen(int|string $chat, ?int $messageId, string $heading,
 function ui_rich_enabled(): bool
 {
     return trim((string) set_get('ui_rich_buttons', '1')) !== '0';
+}
+
+/* ─────────── رندر عمومی: هر صفحهٔ کاربر با دکمه‌های داخل پیام ─────────── */
+
+/** آیا این دکمه‌ها را می‌شود داخل پیام آورد؟ (کپی/وب‌اپ/لینک خاص نه) */
+function ui_rows_rich_safe(array $rows): bool
+{
+    $count = 0;
+    foreach ($rows as $row) {
+        if (!is_array($row)) {
+            return false;
+        }
+        foreach ($row as $button) {
+            if (!is_array($button)) {
+                return false;
+            }
+            $count++;
+            if ($count > 40) {
+                return false;
+            }
+            if (isset($button['copy_text']) || isset($button['web_app'])
+                || isset($button['login_url']) || isset($button['switch_inline_query'])) {
+                return false;
+            }
+            $data = (string) ($button['callback_data'] ?? '');
+            if ($data !== '' && strlen($data) > 64) {
+                return false;
+            }
+            if ($data === '' && !isset($button['url'])) {
+                return false;
+            }
+        }
+    }
+    return $count > 0;
+}
+
+/**
+ * HTML سبک ربات → بلوک‌های RichMessage.
+ * null یعنی «این متن را نمی‌شود امن تبدیل کرد» و فراخواننده باید پیام معمولی بفرستد.
+ * @return array<int, array<string, mixed>>|null
+ */
+function ui_html_blocks(string $html): ?array
+{
+    $html = str_replace(["\r\n", "<br />", "<br/>", "<br>"], "\n", $html);
+    $lines = explode("\n", $html);
+    $blocks = [];
+    foreach ($lines as $line) {
+        $line = rtrim($line);
+        $nodes = ui_inline_nodes($line);
+        if ($nodes === null) {
+            return null;
+        }
+        if ($nodes === '' || $nodes === []) {
+            continue;
+        }
+        $blocks[] = ['type' => 'paragraph', 'text' => $nodes];
+    }
+    if ($blocks === []) {
+        return null;
+    }
+    if (count($blocks) > 400) {
+        return null;
+    }
+    return $blocks;
+}
+
+/**
+ * یک خط HTML → RichText (رشته یا آرایهٔ نودها). null = تگ پشتیبانی‌نشده.
+ * @return string|array<int, array<string, mixed>>|null
+ */
+function ui_inline_nodes(string $line): string|array|null
+{
+    $line = trim($line);
+    if ($line === '') {
+        return '';
+    }
+    if (strpos($line, '<') === false) {
+        return html_entity_decode($line, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    }
+    $map = [
+        'b' => 'bold', 'strong' => 'bold',
+        'i' => 'italic', 'em' => 'italic',
+        'u' => 'underline', 'ins' => 'underline',
+        's' => 'strikethrough', 'strike' => 'strikethrough', 'del' => 'strikethrough',
+        'code' => 'code',
+        'tg-spoiler' => 'spoiler',
+    ];
+    $nodes = [];
+    $buffer = '';
+    $stack = [];
+    $offset = 0;
+    $length = strlen($line);
+    while ($offset < $length) {
+        $lt = strpos($line, '<', $offset);
+        if ($lt === false) {
+            $buffer .= substr($line, $offset);
+            break;
+        }
+        $buffer .= substr($line, $offset, $lt - $offset);
+        $gt = strpos($line, '>', $lt);
+        if ($gt === false) {
+            return null;
+        }
+        $tag = substr($line, $lt + 1, $gt - $lt - 1);
+        $offset = $gt + 1;
+        $closing = str_starts_with($tag, '/');
+        $name = strtolower(trim($closing ? substr($tag, 1) : $tag));
+        $name = preg_replace('/\s.*$/', '', $name) ?? $name;
+        if ($name === 'tg-emoji') {
+            continue;                       // فقط متن داخلی می‌ماند
+        }
+        if (!isset($map[$name])) {
+            return null;                    // <a>، <pre> و بقیه: پیام معمولی
+        }
+        if ($closing) {
+            if ($stack === [] || end($stack) !== $name) {
+                return null;
+            }
+            array_pop($stack);
+            $text = html_entity_decode($buffer, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+            $buffer = '';
+            if ($text === '') {
+                continue;
+            }
+            $node = ['type' => $map[$name], 'text' => $text];
+            $nodes[] = $node;
+            continue;
+        }
+        if ($buffer !== '') {
+            $nodes[] = html_entity_decode($buffer, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+            $buffer = '';
+        }
+        $stack[] = $name;
+    }
+    if ($stack !== []) {
+        return null;
+    }
+    if ($buffer !== '') {
+        $nodes[] = html_entity_decode($buffer, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    }
+    if ($nodes === []) {
+        return '';
+    }
+    if (count($nodes) === 1 && is_string($nodes[0])) {
+        return str_replace('\n', ' ', $nodes[0]);
+    }
+    return $nodes;
+}
+
+/**
+ * نمایش هر صفحهٔ کاربر: اگر تلگرام دکمهٔ داخل پیام را پشتیبانی کند، همان؛
+ * وگرنه دقیقاً رفتار قبلی (پیام HTML + دکمه‌های شیشه‌ای).
+ */
+function ui_show(int|string $chat, ?int $messageId, string $html, ?array $kb = null): void
+{
+    if (!ui_rich_enabled()) {
+        Tg::show($chat, $messageId, $html, $kb);
+        return;
+    }
+    $rows = kb_ensure_back(kb_clean($kb));
+    if ($rows === null || $rows === [] || !ui_rows_rich_safe($rows)) {
+        Tg::show($chat, $messageId, $html, $kb);
+        return;
+    }
+    $blocks = ui_html_blocks($html);
+    if ($blocks === null) {
+        Tg::show($chat, $messageId, $html, $kb);
+        return;
+    }
+    foreach (ui_rich_blocks($rows) as $block) {
+        $blocks[] = $block;
+    }
+    if (count($blocks) > 480) {
+        Tg::show($chat, $messageId, $html, $kb);
+        return;
+    }
+    if (Tg::$dry) {
+        /* در تست‌ها و حالت خشک: همان مسیر rich اما بدون تغییر رفتار fallback */
+    }
+    if (!Tg::rich($chat, $messageId, ['blocks' => $blocks, 'is_rtl' => true])) {
+        Tg::show($chat, $messageId, $html, $kb);
+    }
 }
