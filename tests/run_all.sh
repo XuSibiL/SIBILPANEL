@@ -30,6 +30,7 @@ tests=(
   "php tests/test_gateway_usage_and_nav.php"
   "php tests/test_nav_back_sections.php"
   "php tests/test_ui_menu_and_rich.php"
+  "php tests/test_text_html_balance.php"
   "bash tests/test_cli_safety.sh"
 )
 
