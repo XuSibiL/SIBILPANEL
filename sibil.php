@@ -21,7 +21,7 @@
 
 declare(strict_types=1);
 
-const PANEL_VERSION = '3.24.0';
+const PANEL_VERSION = '3.24.1';
 const IRAN_OFFSET   = 3.5 * 3600;
 const DAY           = 86400;
 
@@ -5669,38 +5669,95 @@ function rb_role_force_on(array $keys): array
  * ربکا: دسترسی‌های ادمین‌ها و سودو مالِ نقش سودو/دسترسی کامل است؛ نقش معمولی
  * اصلاً چنین کلیدهایی ندارد. پس فقط کلیدهای خودِ همان نقش نشان داده می‌شوند.
  */
-function rb_role_allowed_groups(string $base): array
+/**
+ * ماتریس دسترسی هر نقش، دقیقاً همان چیزی که خودِ پنل ربکا می‌دهد.
+ * (منبع: پاسخِ پنل هنگام ساخت ادمینِ موقت با هر نقش؛ fallback آفلاین)
+ *   · معمولی (standard): ۱۸ کلید — از بخش‌ها فقط «هاست‌ها»، بدون مدیریت
+ *     ادمین‌ها، بدون هیچ کلید سودو، بدون set_flow و allow_custom_key.
+ *   · سودو (sudo): ۳۷ کلید — از مدیریت ادمین‌ها فقط «مشاهده» و «ویرایش».
+ *   · کامل (full_access): هر ۴۰ کلید — چیزی نیست که نداشته باشد.
+ */
+function rb_role_key_matrix(): array
 {
-    if ($base === 'standard') {
-        return ['users', 'sections', 'self_permissions'];
+    $usersAll = ['users.create', 'users.delete', 'users.reset_usage', 'users.periodic_usage_reset',
+        'users.revoke', 'users.create_on_hold', 'users.allow_unlimited_data',
+        'users.allow_unlimited_expire', 'users.allow_next_plan', 'users.advanced_actions',
+        'users.set_flow', 'users.allow_custom_key', 'users.manage_speed_limit', 'users.manage_ip_limit'];
+    $usersStd = array_values(array_diff($usersAll, ['users.set_flow', 'users.allow_custom_key']));
+    $sections = ['sections.usage', 'sections.admins', 'sections.services', 'sections.hosts',
+        'sections.nodes', 'sections.integrations', 'sections.xray'];
+    $selfStd = ['self_permissions.self_myaccount', 'self_permissions.self_change_password',
+        'self_permissions.self_api_keys', 'self_permissions.self_sessions',
+        'self_permissions.self_2fa'];
+    $sudoKeys = ['sudo.nodes', 'sudo.xray', 'sudo.settings', 'sudo.subscriptions',
+        'sudo.backups', 'sudo.maintenance', 'sudo.phpmyadmin', 'sudo.notes'];
+    return [
+        'standard' => array_merge($usersStd, ['sections.hosts'], $selfStd),
+        'sudo' => array_merge($usersAll,
+            ['admin_management.can_view', 'admin_management.can_edit'],
+            $sections,
+            array_merge($selfStd, ['self_permissions.self_placeholders']),
+            $sudoKeys),
+        'full_access' => array_keys(rb_permission_catalog()),
+    ];
+}
+
+/** کلیدهای قالبِ نقش از کشِ خود پنل — بدون هیچ درخواست شبکه‌ای. */
+function rb_role_template_cached(int $panelId, string $base): array
+{
+    $catalog = array_keys(rb_permission_catalog());
+    $cache = json_decode((string) set_get('rb_tpl_' . $panelId, '{}'), true);
+    if (!is_array($cache) || !isset($cache['keys'][$base]) || !is_array($cache['keys'][$base])) {
+        return [];
     }
-    return array_keys(rb_permission_groups());
+    $set = array_flip(array_map('strval', (array) $cache['keys'][$base]));
+    return array_values(array_filter($catalog, fn($key) => isset($set[$key])));
+}
+
+/**
+ * کلیدهایی که «این نقش» واقعاً می‌تواند داشته باشد — به ترتیب کاتالوگ.
+ * هیچ کلیدی بیرون از این لیست نه نمایش داده می‌شود، نه ذخیره.
+ */
+function rb_role_available_keys(int $panelId, string $base): array
+{
+    $catalog = array_keys(rb_permission_catalog());
+    if ($base === 'full_access') {
+        return $catalog;
+    }
+    $keys = rb_role_template_cached($panelId, $base);
+    if ($keys === []) {
+        $keys = rb_role_key_matrix()[$base] ?? [];
+    }
+    $set = array_flip($keys);
+    $out = array_values(array_filter($catalog, fn($key) => isset($set[$key])));
+    return $out !== [] ? $out : (rb_role_key_matrix()['standard'] ?? []);
+}
+
+function rb_role_allowed_groups(string $base, int $panelId = 0): array
+{
+    $out = [];
+    foreach (array_keys(rb_permission_groups()) as $group) {
+        if (rb_role_section_keys($base, $group, $panelId) !== []) {
+            $out[] = $group;
+        }
+    }
+    return $out;
 }
 
 /** آیا این نقش اجازهٔ داشتن/تنظیم این کلید را دارد؟ */
-function rb_role_allows_key(string $base, string $key): bool
+function rb_role_allows_key(string $base, string $key, int $panelId = 0): bool
 {
-    if ($base === 'full_access') {
-        return true;
-    }
-    if ($base === 'standard') {
-        return in_array((string) strstr($key, '.', true), ['users', 'sections', 'self_permissions'], true);
-    }
-    /* سودو: مدیریت ادمین‌ها فقط دیدن و ویرایش — سه کلید مدیریت سودو/سشن/۲FA
-       مخصوص دسترسی کامل است. */
-    if (str_starts_with($key, 'admin_management.')) {
-        return in_array(substr($key, strlen('admin_management.')), ['can_view', 'can_edit'], true);
-    }
-    return true;
+    return in_array((string) $key, rb_role_available_keys($panelId, $base), true);
 }
 
 /** فیلتر یک لیست کلید بر اساس نقش. */
-function rb_role_filter_keys(string $base, array $keys): array
+function rb_role_filter_keys(string $base, array $keys, int $panelId = 0): array
 {
+    $available = rb_role_available_keys($panelId, $base);
     $out = [];
     foreach ($keys as $key) {
         $key = (string) $key;
-        if (rb_role_allows_key($base, $key)) {
+        if (in_array($key, $available, true)) {
             $out[] = $key;
         }
     }
@@ -5708,12 +5765,15 @@ function rb_role_filter_keys(string $base, array $keys): array
 }
 
 /** کلیدهای یک بخش که برای این نقش قابل تنظیم است. */
-function rb_role_section_keys(string $base, string $group): array
+function rb_role_section_keys(string $base, string $group, int $panelId = 0): array
 {
-    if (!in_array($group, rb_role_allowed_groups($base), true)) {
-        return [];
+    $out = [];
+    foreach (rb_role_available_keys($panelId, $base) as $key) {
+        if ((string) strstr($key, '.', true) === $group) {
+            $out[] = $key;
+        }
     }
-    return rb_role_filter_keys($base, rb_group_keys($group));
+    return $out;
 }
 
 /** کلیدهای مؤثر یک نقش آماده: اول از پنل، بعد پیش‌فرض داخلی. */
@@ -5721,7 +5781,7 @@ function rb_role_template_keys(int $panelId, string $base): array
 {
     $fromPanel = rb_panel_role_template($panelId, $base);
     $keys = $fromPanel !== [] ? $fromPanel : rb_preset_keys($base);
-    return rb_role_filter_keys($base, $keys);
+    return rb_role_filter_keys($base, $keys, $panelId);
 }
 
 /** کلیدهای یک نقش آماده. */
@@ -33564,11 +33624,14 @@ function rb_role_editor_view(int $uid, int $panelId, int $roleId, string $group 
     }
     $name = (string) ($role['name'] ?? '');
     $base = (string) ($role['role'] ?? 'standard');
-    $perms = rb_role_permission_keys($role);
+    /* v3.24.1 — فقط کلیدهایی که خودِ پنل برای این نقش می‌دهد؛ بقیه حتی
+       شمرده هم نمی‌شوند (نقش‌های قدیمی که کلید اضافه داشتند هم پاک می‌شوند). */
+    $available = rb_role_available_keys($panelId, $base);
+    $perms = array_values(array_intersect(rb_role_permission_keys($role), $available));
     $services = rb_role_service_ids($role);
     $speed = (int) ($role['speed_limit'] ?? 0);
     $ip = (int) ($role['ip_limit'] ?? 0);
-    $total = count(rb_permission_catalog());
+    $total = count($available);
 
     $text = '🎭 ' . ($name !== '' ? rb_base_label($base) . ' — <b>' . e($name) . '</b>'
             : rb_base_label($base) . ' — <i>نام تنظیم نشده</i>') . "\n"
@@ -33578,7 +33641,7 @@ function rb_role_editor_view(int $uid, int $panelId, int $roleId, string $group 
         . '📱 محدودیت IP: <b>' . ($ip > 0 ? fa_digits($ip) . ' دستگاه' : 'نامحدود') . "</b>\n"
         . '🧩 سرویس: <b>' . ($services === [] ? 'همه' : fa_digits(count($services)) . ' انتخاب‌شده') . "</b>\n"
         . '🔑 دسترسی‌ها: <b>' . fa_digits(count($perms)) . '</b> از '
-        . fa_digits(count(rb_role_filter_keys($base, array_keys(rb_permission_catalog())))) . "\n"
+        . fa_digits($total) . "\n"
         . SEP . "\n"
         . '<b>بخش‌ها</b> — هر بخش را باز کن و کلیدهایش را تنظیم کن.\n'
         . '<i>تغییر هر بخش همان‌جا در پیش‌نویس می‌ماند؛ با «بازگشت به تنظیمات نقش» '
@@ -33590,12 +33653,12 @@ function rb_role_editor_view(int $uid, int $panelId, int $roleId, string $group 
         . ($name !== '' ? ' · ' . mb_substr($name, 0, 16) : ' · خالی'),
         'ad:rb:ask:' . $panelId . ':' . $roleId . ':name', $name !== '')];
     /* یک ردیف برای هر بخشی که «این نقش» اجازهٔ داشتنش را دارد */
-    $allowed = rb_role_allowed_groups($base);
+    $allowed = rb_role_allowed_groups($base, $panelId);
     foreach (rb_permission_groups() as $gkey => $gmeta) {
         if (!in_array($gkey, $allowed, true)) {
             continue;
         }
-        $keys = rb_role_section_keys($base, $gkey);
+        $keys = rb_role_section_keys($base, $gkey, $panelId);
         if ($keys === []) {
             continue;
         }
@@ -33655,8 +33718,8 @@ function rb_role_section_view(int $uid, int $panelId, int $roleId, string $group
     }
     $name = (string) ($role['name'] ?? '');
     $base = (string) ($role['role'] ?? 'standard');
-    $perms = rb_role_permission_keys($role);
-    $keys = rb_role_section_keys($base, $group);
+    $keys = rb_role_section_keys($base, $group, $panelId);
+    $perms = array_values(array_intersect(rb_role_permission_keys($role), $keys));
     if ($keys === []) {
         return rb_role_editor_view($uid, $panelId, $roleId);
     }
@@ -34104,7 +34167,7 @@ function rb_route(int|string $chat, ?int $messageId, array $parts): void
             $group = (string) ($parts[6] ?? '');
             [$okRole, $role] = rb_role_draft($uid, $panelId, $roleId);
             $baseScope = (string) ($role['role'] ?? 'standard');
-            if (!rb_role_allows_key($baseScope, $code)) {
+            if (!rb_role_allows_key($baseScope, $code, $panelId)) {
                 /* کلیدی که مالِ نقش دیگری است (مثلاً سودو برای نقش معمولی) */
                 Tg::answer((string) $messageId, 'این دسترسی برای این نقش قابل تنظیم نیست.', true);
                 screen_rb_role_editor($chat, $messageId, $panelId, $roleId, $group);
@@ -34172,7 +34235,7 @@ function rb_route(int|string $chat, ?int $messageId, array $parts): void
                 ? (string) $role['role'] : 'standard';
             /* نقش فقط کلیدهای مجازِ خودش را ذخیره می‌کند */
             $permsSave = json_encode(rb_role_filter_keys($baseSave,
-                rb_role_permission_keys($role)), JSON_UNESCAPED_UNICODE);
+                rb_role_permission_keys($role), $panelId), JSON_UNESCAPED_UNICODE);
             $svcSave = json_encode(rb_role_service_ids($role));
             if ($okRole && (int) $role['id'] > 0) {
                 DB::exec('UPDATE rb_roles SET role=?, permissions=?, services=?, speed_limit=?, '
@@ -34292,7 +34355,9 @@ function rb_role_readonly_view(int $panelId, array $role): array
     $panel = rb_panel($panelId);
     $base = (string) ($role['role'] ?? 'standard');
     $meta = rb_base_presets()[$base] ?? null;
-    $perms = rb_role_permission_keys($role);
+    /* v3.24.1 — همان فیلتر ویرایشگر: چیزی که این نقش نمی‌تواند داشته باشد شمرده نمی‌شود */
+    $available = rb_role_available_keys($panelId, $base);
+    $perms = array_values(array_intersect(rb_role_permission_keys($role), $available));
     $services = rb_role_service_ids($role);
     $speed = (int) ($role['speed_limit'] ?? 0);
     $ip = (int) ($role['ip_limit'] ?? 0);
@@ -34303,9 +34368,9 @@ function rb_role_readonly_view(int $panelId, array $role): array
     $text = ($meta['emoji'] ?? '🎭') . ' <b>' . e((string) ($role['name'] ?? rb_base_label($base)))
         . '</b>' . "\n" . SEP . "\n"
         . '🔑 دسترسی‌ها: <b>' . fa_digits(count($perms)) . '</b> از '
-        . fa_digits(count(rb_permission_catalog())) . "\n";
+        . fa_digits(count($available)) . "\n";
     foreach (rb_permission_groups() as $gkey => $gmeta) {
-        $keys = rb_group_keys($gkey);
+        $keys = rb_role_section_keys($base, $gkey, $panelId);
         if ($keys === []) {
             continue;
         }

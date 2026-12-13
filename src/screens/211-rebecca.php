@@ -445,11 +445,14 @@ function rb_role_editor_view(int $uid, int $panelId, int $roleId, string $group 
     }
     $name = (string) ($role['name'] ?? '');
     $base = (string) ($role['role'] ?? 'standard');
-    $perms = rb_role_permission_keys($role);
+    /* v3.24.1 — فقط کلیدهایی که خودِ پنل برای این نقش می‌دهد؛ بقیه حتی
+       شمرده هم نمی‌شوند (نقش‌های قدیمی که کلید اضافه داشتند هم پاک می‌شوند). */
+    $available = rb_role_available_keys($panelId, $base);
+    $perms = array_values(array_intersect(rb_role_permission_keys($role), $available));
     $services = rb_role_service_ids($role);
     $speed = (int) ($role['speed_limit'] ?? 0);
     $ip = (int) ($role['ip_limit'] ?? 0);
-    $total = count(rb_permission_catalog());
+    $total = count($available);
 
     $text = '🎭 ' . ($name !== '' ? rb_base_label($base) . ' — <b>' . e($name) . '</b>'
             : rb_base_label($base) . ' — <i>نام تنظیم نشده</i>') . "\n"
@@ -459,7 +462,7 @@ function rb_role_editor_view(int $uid, int $panelId, int $roleId, string $group 
         . '📱 محدودیت IP: <b>' . ($ip > 0 ? fa_digits($ip) . ' دستگاه' : 'نامحدود') . "</b>\n"
         . '🧩 سرویس: <b>' . ($services === [] ? 'همه' : fa_digits(count($services)) . ' انتخاب‌شده') . "</b>\n"
         . '🔑 دسترسی‌ها: <b>' . fa_digits(count($perms)) . '</b> از '
-        . fa_digits(count(rb_role_filter_keys($base, array_keys(rb_permission_catalog())))) . "\n"
+        . fa_digits($total) . "\n"
         . SEP . "\n"
         . '<b>بخش‌ها</b> — هر بخش را باز کن و کلیدهایش را تنظیم کن.\n'
         . '<i>تغییر هر بخش همان‌جا در پیش‌نویس می‌ماند؛ با «بازگشت به تنظیمات نقش» '
@@ -471,12 +474,12 @@ function rb_role_editor_view(int $uid, int $panelId, int $roleId, string $group 
         . ($name !== '' ? ' · ' . mb_substr($name, 0, 16) : ' · خالی'),
         'ad:rb:ask:' . $panelId . ':' . $roleId . ':name', $name !== '')];
     /* یک ردیف برای هر بخشی که «این نقش» اجازهٔ داشتنش را دارد */
-    $allowed = rb_role_allowed_groups($base);
+    $allowed = rb_role_allowed_groups($base, $panelId);
     foreach (rb_permission_groups() as $gkey => $gmeta) {
         if (!in_array($gkey, $allowed, true)) {
             continue;
         }
-        $keys = rb_role_section_keys($base, $gkey);
+        $keys = rb_role_section_keys($base, $gkey, $panelId);
         if ($keys === []) {
             continue;
         }
@@ -536,8 +539,8 @@ function rb_role_section_view(int $uid, int $panelId, int $roleId, string $group
     }
     $name = (string) ($role['name'] ?? '');
     $base = (string) ($role['role'] ?? 'standard');
-    $perms = rb_role_permission_keys($role);
-    $keys = rb_role_section_keys($base, $group);
+    $keys = rb_role_section_keys($base, $group, $panelId);
+    $perms = array_values(array_intersect(rb_role_permission_keys($role), $keys));
     if ($keys === []) {
         return rb_role_editor_view($uid, $panelId, $roleId);
     }
@@ -985,7 +988,7 @@ function rb_route(int|string $chat, ?int $messageId, array $parts): void
             $group = (string) ($parts[6] ?? '');
             [$okRole, $role] = rb_role_draft($uid, $panelId, $roleId);
             $baseScope = (string) ($role['role'] ?? 'standard');
-            if (!rb_role_allows_key($baseScope, $code)) {
+            if (!rb_role_allows_key($baseScope, $code, $panelId)) {
                 /* کلیدی که مالِ نقش دیگری است (مثلاً سودو برای نقش معمولی) */
                 Tg::answer((string) $messageId, 'این دسترسی برای این نقش قابل تنظیم نیست.', true);
                 screen_rb_role_editor($chat, $messageId, $panelId, $roleId, $group);
@@ -1053,7 +1056,7 @@ function rb_route(int|string $chat, ?int $messageId, array $parts): void
                 ? (string) $role['role'] : 'standard';
             /* نقش فقط کلیدهای مجازِ خودش را ذخیره می‌کند */
             $permsSave = json_encode(rb_role_filter_keys($baseSave,
-                rb_role_permission_keys($role)), JSON_UNESCAPED_UNICODE);
+                rb_role_permission_keys($role), $panelId), JSON_UNESCAPED_UNICODE);
             $svcSave = json_encode(rb_role_service_ids($role));
             if ($okRole && (int) $role['id'] > 0) {
                 DB::exec('UPDATE rb_roles SET role=?, permissions=?, services=?, speed_limit=?, '
@@ -1173,7 +1176,9 @@ function rb_role_readonly_view(int $panelId, array $role): array
     $panel = rb_panel($panelId);
     $base = (string) ($role['role'] ?? 'standard');
     $meta = rb_base_presets()[$base] ?? null;
-    $perms = rb_role_permission_keys($role);
+    /* v3.24.1 — همان فیلتر ویرایشگر: چیزی که این نقش نمی‌تواند داشته باشد شمرده نمی‌شود */
+    $available = rb_role_available_keys($panelId, $base);
+    $perms = array_values(array_intersect(rb_role_permission_keys($role), $available));
     $services = rb_role_service_ids($role);
     $speed = (int) ($role['speed_limit'] ?? 0);
     $ip = (int) ($role['ip_limit'] ?? 0);
@@ -1184,9 +1189,9 @@ function rb_role_readonly_view(int $panelId, array $role): array
     $text = ($meta['emoji'] ?? '🎭') . ' <b>' . e((string) ($role['name'] ?? rb_base_label($base)))
         . '</b>' . "\n" . SEP . "\n"
         . '🔑 دسترسی‌ها: <b>' . fa_digits(count($perms)) . '</b> از '
-        . fa_digits(count(rb_permission_catalog())) . "\n";
+        . fa_digits(count($available)) . "\n";
     foreach (rb_permission_groups() as $gkey => $gmeta) {
-        $keys = rb_group_keys($gkey);
+        $keys = rb_role_section_keys($base, $gkey, $panelId);
         if ($keys === []) {
             continue;
         }
