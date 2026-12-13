@@ -265,14 +265,8 @@ function panel_charge_once_inner(array $panel, int $usedBytes, bool $hourlyEnabl
         return $out;   // پنل تست و پنل نامحدود هیچ صورتحساب محلی ندارند
     }
     $panel = panel_sync_prices($panel);
-    /* پنل حجمیِ ربکا فقط «به ازای مصرف» است: اگر روی محصول/پنل عدد ساعتیِ
-       قدیمی مانده باشد، هرگز کسر ساعتی انجام نمی‌شود. */
-    if ($hourlyEnabled) {
-        $pgRowForKind = panel_pg_row($panel);
-        if ($pgRowForKind !== null && panel_kind($pgRowForKind) === 'rebecca') {
-            $hourlyEnabled = false;
-        }
-    }
+    /* v3.24.3 — پنل حجمیِ ربکا هم «اجارهٔ ساعتیِ خودِ پنل» دارد؛ فقط وقتی
+       `hourly_price` صفر باشد کسر ساعتی انجام نمی‌شود (نه به‌خاطر نوع پنل). */
     $amounts = panel_meter_amounts($panel, $usedBytes, $hourlyEnabled, $perGbEnabled);
     $charge = $amounts['gb_cost'] + $amounts['hours_cost'];
     $note = [];

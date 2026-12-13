@@ -21,7 +21,7 @@
 
 declare(strict_types=1);
 
-const PANEL_VERSION = '3.24.2';
+const PANEL_VERSION = '3.24.3';
 const IRAN_OFFSET   = 3.5 * 3600;
 const DAY           = 86400;
 
@@ -7436,13 +7436,13 @@ function prepaid_hours(): int
     return max(0, min(168, set_int('prepaid_hours', 24)));
 }
 
-/** مبلغ پیش‌پرداخت = قیمت ساعتی × ساعت‌های پیش‌پرداخت */
+/**
+ * مبلغ پیش‌پرداخت = قیمت ساعتی × ساعت‌های پیش‌پرداخت
+ * v3.24.3 — برای پنل ربکا هم پیش‌پرداخت ساعتی محاسبه می‌شود (اگر قیمت ساعتی
+ * محصول صفر باشد نتیجه صفر است)، چون خودِ پنل اجارهٔ ساعتی دارد.
+ */
 function panel_prepaid_amount(array $product): int
 {
-    /* پنل حجمیِ ربکا فقط «به ازای مصرف» است: نه پیش‌پرداخت ساعتی، نه کسر ساعتی. */
-    if (product_panel_is_rebecca($product)) {
-        return 0;
-    }
     $hourly = max(0, (int) ($product['hourly_price'] ?? 0));
     if ($hourly === 0 || !set_bool('billing_hourly', true)) {
         return 0;
@@ -9863,34 +9863,35 @@ function screen_product_admin(int|string $chat, ?int $messageId, int $productId)
         . e($panel['name'] ?? 'پیش‌فرض') . "\n\n";
     if (product_is_unlimited($product)) {
         $hourlyUnlimited = product_is_hourly_unlimited($product);
+        $rentNow = max(0, (int) ($product['hourly_price'] ?? 0));
+        $perUserNow = unlimited_user_price($product);
         $text = $base
             . '♾️ <b>نوع فروش: پنل نامحدود بر پایهٔ تعداد کاربر'
-                . ($hourlyUnlimited ? ' با صورتحساب ساعتی' : ' (روش قدیمی)') . '</b>' . "\n"
+                . ($hourlyUnlimited ? ' — صورتحساب ساعتی روشن' : ' — صورتحساب ساعتی خاموش (مدل قدیمی)') . '</b>' . "\n"
+            . '🏷 قیمت ساعتی خودِ پنل: <b>'
+                . ($rentNow > 0 ? money($rentNow) . ' در ساعت' : 'رایگان ✅') . "</b>\n"
             . ($hourlyUnlimited
-                ? ('🏷 قیمت ساعتی خودِ پنل: <b>'
-                        . ((int) $product['hourly_price'] > 0 ? money((int) $product['hourly_price']) : 'رایگان') . "</b>\n"
-                    . '👤 قیمت ساعتی هر کاربرِ آنلاین: <b>' . money(unlimited_user_price($product)) . "</b>\n"
-                    . '<i>اجارهٔ پنل هر ساعت و نرخ کاربر فقط در ساعت‌های آنلاین حساب می‌شود؛ تسویه هر ساعت انجام می‌شود.</i>' . "\n")
-                : ('💵 قیمت هر کاربر: <b>' . money(unlimited_user_price($product)) . "</b>\n"
-                    . '<i>این محصول/فروش‌های قبلی با مدل پیش‌پرداخت حفظ شده‌اند.</i>' . "\n"))
+                ? '👤 قیمت ساعتی هر کاربرِ آنلاین: <b>' . money($perUserNow) . "</b>\n"
+                : '💵 قیمت هر کاربر (مدل قدیمی، یک‌بار): <b>' . money($perUserNow) . "</b>\n")
+            . ($hourlyUnlimited
+                ? '<i>اجارهٔ پنل هر ساعت و نرخ کاربر فقط در ساعت‌های آنلاین حساب می‌شود؛ تسویه هر ساعت انجام می‌شود.</i>' . "\n"
+                : '<i>فروش‌های قبلی با مدل پیش‌پرداخت حفظ شده‌اند؛ برای فروش تازه مدل ساعتی را روشن کنید.</i>' . "\n")
             . '💰 پیش‌پرداخت اولیهٔ پنل: <b>'
                 . ((int) ($product['prepaid_amount'] ?? 0) > 0
                     ? money((int) $product['prepaid_amount'])
                     : 'ندارد (صفر)') . "</b>\n"
-            . ($hourlyUnlimited
-                ? ('💰 حداقل موجودی کیف پول برای خرید: <b>'
-                    . money(max(0, (int) ($product['min_balance'] ?? 0))) . "</b>\n")
-                : '')
+            . '💰 حداقل موجودی کیف پول برای خرید: <b>'
+                . money(max(0, (int) ($product['min_balance'] ?? 0))) . "</b>\n"
             . '📱 دستگاهِ نمایش محصول: ' . limit_text((int) ($product['device_limit'] ?? 0)) . "\n"
             . '🎭 نقش پنل: '
             . role_title((int) $product['panel_id'], (int) $product['role_id']) . "\n\n"
             . UNLIMITED_ROLE_GUIDE;
         $rows = [
-            ...($hourlyUnlimited ? [[btn('🏷 قیمت ساعتی خودِ پنل', "ad:pf:$productId:hourly", null, 'primary')]] : []),
+            [btn('🏷 قیمت ساعتی خودِ پنل', "ad:pf:$productId:hourly", null, 'primary')],
             [btn($hourlyUnlimited ? '👤 نرخ هر کاربرِ آنلاین / ساعت' : '💵 قیمت هر کاربر', "ad:pf:$productId:peruser"),
              btn('💰 پیش‌پرداخت اولیه', "ad:pf:$productId:prepaid")],
-            ...($hourlyUnlimited ? [[btn('💰 حداقل موجودی', "ad:pf:$productId:minbal"),
-                btn('📱 دستگاه', "ad:pf:$productId:devices")]] : [[btn('📱 دستگاه', "ad:pf:$productId:devices")]]),
+            [btn('💰 حداقل موجودی', "ad:pf:$productId:minbal"),
+             btn('📱 دستگاه', "ad:pf:$productId:devices")],
             [btn('✏️ نام', "ad:pf:$productId:name"), btn('🎨 ایموجی', "ad:pf:$productId:emoji")],
             [btn('🧩 توضیح/تانل', "ad:pf:$productId:tagline")],
             [btn('🔌 پنل مقصد', "ad:prod:$productId:sp"),
@@ -9907,25 +9908,34 @@ function screen_product_admin(int|string $chat, ?int $messageId, int $productId)
     }
     $cap = (float) $product['data_cap_gb'] > 0
         ? fa_digits((float) $product['data_cap_gb']) . ' گیگ' : 'نامحدود';
-    /* پنل ربکا با فروش حجمی فقط «به ازای مصرف» است؛ قیمت ساعتی روی آن
-       بی‌معناست و نباید نه پرسیده شود نه نمایش داده شود. */
-    $rbMetered = $panel !== null && panel_kind($panel) === 'rebecca';
+    /* v3.24.3 — «قیمت ساعتی خودِ پنل» روی همهٔ محصولات حجمی نمایش داده و
+       قابل ویرایش است؛ شامل محصولات پنل ربکا. صفر یعنی این محصول اجارهٔ
+       ساعتی ندارد (فقط به ازای مصرف). */
+    $hourlyPrice = max(0, (int) ($product['hourly_price'] ?? 0));
+    $isRb = $panel !== null && panel_kind($panel) === 'rebecca';
+    $rbRole = $isRb && (int) $product['role_id'] > 0 ? role_row((int) $product['panel_id'], (int) $product['role_id']) : null;
     $text = $base
-        . ($rbMetered
-            ? '⏱ قیمت ساعتی: <b>ندارد</b> (فقط به ازای مصرف)' . "\n"
-            : '⏱ اجارهٔ ساعتی: <b>' . money((int) $product['hourly_price']) . "</b>\n")
+        . '⏱ قیمت ساعتی خودِ پنل: <b>'
+        . ($hourlyPrice > 0 ? money($hourlyPrice) . ' در ساعت' : 'ندارد (فقط به ازای مصرف)')
+        . "</b>\n"
         . '💵 قیمت هر گیگ: <b>' . money((int) $product['per_gb_price']) . "</b>\n"
         . '💰 حداقل موجودی: ' . money((int) $product['min_balance']) . "\n"
         . '💳 پیش‌پرداخت اولیه: ' . ((int) ($product['prepaid_amount'] ?? 0) > 0
             ? money((int) $product['prepaid_amount']) : 'ندارد') . "\n"
         . '👤 سقف کاربر: ' . fa_digits((int) $product['max_users']) . ' · 📱 دستگاه: '
         . limit_text((int) $product['device_limit']) . "\n"
+        . ($rbRole !== null
+            ? '🛡 محدودیت نقش: ' . ((int) ($rbRole['ip_limit'] ?? 0) > 0
+                ? fa_digits((int) $rbRole['ip_limit']) . ' کاربر همزمان (IP)'
+                : 'نامحدود') . "\n" : '')
         . '⏳ اعتبار: ' . fa_digits((int) $product['days']) . ' روز · 📦 حجم: ' . $cap . "\n"
         . '🎭 نقش پنل: '
         . role_title((int) $product['panel_id'], (int) $product['role_id']) . "\n"
-        . '🏷 پیشوند: <code>' . e($product['panel_prefix']) . '</code>';
+        . '🏷 پیشوند: ' . (trim((string) $product['panel_prefix']) !== ''
+            ? '<code>' . e((string) $product['panel_prefix']) . '</code>'
+            : '<i>ندارد (نام کاربری رندوم ساخته می‌شود)</i>');
     $rows = [
-        ...($rbMetered ? [] : [[btn('⏱ قیمت ساعتی', "ad:pf:$productId:hourly")]]),
+        [btn('⏱ قیمت ساعتی خودِ پنل', "ad:pf:$productId:hourly")],
         [btn('💵 قیمت گیگی', "ad:pf:$productId:pergb")],
         [btn('👤 سقف کاربر', "ad:pf:$productId:users"),
          btn('📱 دستگاه', "ad:pf:$productId:devices")],
@@ -17896,7 +17906,10 @@ function wiz_finish(int $uid, array $data): void
                         . '<i>۰ = بابت کاربر چیزی گرفته نمی‌شود.</i>', 'int', 0, '👤 نرخ هر کاربر آنلاین')]
                 : [step_def('per_gb_price', "💵 <b>قیمت هر گیگ مصرف</b> (تومان)\n"
                         . '<i>کسر فقط به ازای مصرف واقعی؛ هر گیگ کامل یک بار.</i>',
-                    'int', 5000, '💵 قیمت هر گیگ')];
+                    'int', 5000, '💵 قیمت هر گیگ'),
+                   step_def('hourly_price', "⏱ <b>قیمت ساعتی خودِ پنل</b> (اجارهٔ پنل، تومان در ساعت)\n"
+                        . '<i>۰ = این محصول اجارهٔ ساعتی ندارد و فقط گیگی حساب می‌شود.</i>',
+                    'int', 0, '⏱ اجارهٔ ساعتی پنل')];
             wiz_start($uid, 'prod_new_rb_price', $priceSteps, ['draft' => $draft]);
             return;
         }
@@ -20515,9 +20528,9 @@ function handle_callback_inner(array $cb): void
                 $unlimitedFields = ['name', 'emoji', 'peruser', 'hourly', 'devices', 'prepaid'];
                 /* حداقل موجودی کنترل فروش جدیدِ مدل ساعتیِ واقعی است؛ محصولات
                    نامحدود قدیمی عمداً با تنظیمات گذشته‌شان دست‌نخورده می‌مانند. */
-                if (product_is_hourly_unlimited($product)) {
-                    $unlimitedFields[] = 'minbal';
-                }
+                /* v3.24.3 — حداقل موجودی همیشه قابل ویرایش است (خودِ فیلد
+                   مستقل از مدل صورتحساب وجود دارد). */
+                $unlimitedFields[] = 'minbal';
                 if (!in_array($field, $unlimitedFields, true)) {
                     Tg::answer($cbId, 'این تنظیم برای پنل نامحدود با نقش پاسارگارد مدیریت می‌شود.', true);
                     screen_product_admin($chatId, $messageId, $productId);
@@ -21936,14 +21949,8 @@ function panel_charge_once_inner(array $panel, int $usedBytes, bool $hourlyEnabl
         return $out;   // پنل تست و پنل نامحدود هیچ صورتحساب محلی ندارند
     }
     $panel = panel_sync_prices($panel);
-    /* پنل حجمیِ ربکا فقط «به ازای مصرف» است: اگر روی محصول/پنل عدد ساعتیِ
-       قدیمی مانده باشد، هرگز کسر ساعتی انجام نمی‌شود. */
-    if ($hourlyEnabled) {
-        $pgRowForKind = panel_pg_row($panel);
-        if ($pgRowForKind !== null && panel_kind($pgRowForKind) === 'rebecca') {
-            $hourlyEnabled = false;
-        }
-    }
+    /* v3.24.3 — پنل حجمیِ ربکا هم «اجارهٔ ساعتیِ خودِ پنل» دارد؛ فقط وقتی
+       `hourly_price` صفر باشد کسر ساعتی انجام نمی‌شود (نه به‌خاطر نوع پنل). */
     $amounts = panel_meter_amounts($panel, $usedBytes, $hourlyEnabled, $perGbEnabled);
     $charge = $amounts['gb_cost'] + $amounts['hours_cost'];
     $note = [];
@@ -34630,7 +34637,8 @@ function rb_product_create(int $uid, array $d, array $prices): void
             ? '🏷 اجارهٔ ساعتی پنل: ' . ($hourly > 0 ? money($hourly) . ' در ساعت' : 'ندارد') . "\n"
               . '👤 هر کاربرِ آنلاین: ' . ($perUser > 0 ? money($perUser) . ' در ساعت' : 'رایگان') . "\n"
             : '💵 هر گیگ مصرف: ' . money($perGb) . "\n"
-              . '⏱ قیمت ساعتی: ندارد (فقط به ازای مصرف)' . "\n")
+              . '⏱ قیمت ساعتی خودِ پنل: '
+              . ($hourly > 0 ? money($hourly) . ' در ساعت' : 'ندارد (فقط به ازای مصرف)') . "\n")
         . ($groupIds !== '[]' ? "\n👥 گروه «" . e($name) . "» روی پنل ساخته شد.\n" : '')
         . "\n<i>تحویل هر سفارش: یک ادمین با همین نقش در پنل ربکا ساخته می‌شود.</i>";
     Tg::send($uid, $text, [

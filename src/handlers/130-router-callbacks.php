@@ -1937,9 +1937,9 @@ function handle_callback_inner(array $cb): void
                 $unlimitedFields = ['name', 'emoji', 'peruser', 'hourly', 'devices', 'prepaid'];
                 /* حداقل موجودی کنترل فروش جدیدِ مدل ساعتیِ واقعی است؛ محصولات
                    نامحدود قدیمی عمداً با تنظیمات گذشته‌شان دست‌نخورده می‌مانند. */
-                if (product_is_hourly_unlimited($product)) {
-                    $unlimitedFields[] = 'minbal';
-                }
+                /* v3.24.3 — حداقل موجودی همیشه قابل ویرایش است (خودِ فیلد
+                   مستقل از مدل صورتحساب وجود دارد). */
+                $unlimitedFields[] = 'minbal';
                 if (!in_array($field, $unlimitedFields, true)) {
                     Tg::answer($cbId, 'این تنظیم برای پنل نامحدود با نقش پاسارگارد مدیریت می‌شود.', true);
                     screen_product_admin($chatId, $messageId, $productId);

@@ -306,13 +306,13 @@ function prepaid_hours(): int
     return max(0, min(168, set_int('prepaid_hours', 24)));
 }
 
-/** مبلغ پیش‌پرداخت = قیمت ساعتی × ساعت‌های پیش‌پرداخت */
+/**
+ * مبلغ پیش‌پرداخت = قیمت ساعتی × ساعت‌های پیش‌پرداخت
+ * v3.24.3 — برای پنل ربکا هم پیش‌پرداخت ساعتی محاسبه می‌شود (اگر قیمت ساعتی
+ * محصول صفر باشد نتیجه صفر است)، چون خودِ پنل اجارهٔ ساعتی دارد.
+ */
 function panel_prepaid_amount(array $product): int
 {
-    /* پنل حجمیِ ربکا فقط «به ازای مصرف» است: نه پیش‌پرداخت ساعتی، نه کسر ساعتی. */
-    if (product_panel_is_rebecca($product)) {
-        return 0;
-    }
     $hourly = max(0, (int) ($product['hourly_price'] ?? 0));
     if ($hourly === 0 || !set_bool('billing_hourly', true)) {
         return 0;
