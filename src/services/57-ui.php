@@ -182,14 +182,16 @@ function ui_send_reply_menu(int|string $chat, ?int $messageId, string $text,
  * (rich) باشند و برداشتنشان ممکن نباشد، همان صفحهٔ منوی کهنه حذف می‌شود.
  * هیچ پیامی که محتوا دارد (فایل، رسید، کانفیگ) حذف نمی‌شود. */
 
-function ui_screen_note(int|string $chat, int $messageId, bool $richScreen = false): void
+function ui_screen_note(int|string $chat, int $messageId, bool $richScreen = false,
+                        bool $hasButtons = true): void
 {
     if ($messageId <= 0) {
         return;
     }
     $key = (string) $chat;
-    $GLOBALS['ui_screen_msg'][$key]  = $messageId;
-    $GLOBALS['ui_screen_rich'][$key] = $richScreen;
+    $GLOBALS['ui_screen_msg'][$key]   = $messageId;
+    $GLOBALS['ui_screen_rich'][$key]  = $richScreen;
+    $GLOBALS['ui_screen_btns'][$key]  = $hasButtons;
 }
 
 function ui_screen_retire(int|string $chat, ?int $keep = null): void
@@ -199,19 +201,21 @@ function ui_screen_retire(int|string $chat, ?int $keep = null): void
     if ($prev <= 0 || ($keep !== null && $prev === $keep)) {
         return;
     }
-    $rich = !empty($GLOBALS['ui_screen_rich'][$key]);
-    unset($GLOBALS['ui_screen_msg'][$key], $GLOBALS['ui_screen_rich'][$key]);
-    if (!$rich) {
-        $result = Tg::call('editMessageReplyMarkup', [
-            'chat_id'      => $chat,
-            'message_id'   => $prev,
-            'reply_markup' => ['inline_keyboard' => []],
-        ]);
-        if ($result !== null && ($result['ok'] ?? false) === true) {
-            return;
-        }
+    $hadButtons = !empty($GLOBALS['ui_screen_btns'][$key]);
+    unset($GLOBALS['ui_screen_msg'][$key], $GLOBALS['ui_screen_rich'][$key],
+        $GLOBALS['ui_screen_btns'][$key]);
+    if (!$hadButtons) {
+        return;
     }
-    Tg::delete($chat, $prev);
+    /* v3.24.2 — هیچ پیامی حذف نمی‌شود (خواستهٔ مالک: پیام‌های قبلی ربات بمانند).
+       فقط دکمه‌های شیشه‌ای همان پیام بی‌اثر می‌شوند تا لمس کهنه کار نکند.
+       اگر پیام «دکمه‌داخل‌پیام» (rich) باشد، تلگرام اجازهٔ برداشتنشان را نمی‌دهد
+       و پیام دست‌نخورده می‌ماند — هیچ حذفی در کار نیست. */
+    Tg::call('editMessageReplyMarkup', [
+        'chat_id'      => $chat,
+        'message_id'   => $prev,
+        'reply_markup' => ['inline_keyboard' => []],
+    ]);
 }
 
 /** آیا این متن، برچسب یکی از دکمه‌های منو است؟ دادهٔ callback را برمی‌گرداند. */
