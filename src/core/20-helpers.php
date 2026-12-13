@@ -205,3 +205,11 @@ function log_device_guard(string $event, array $context = []): void
     log_to_file('device_guard.log', $line);
 }
 
+
+/**
+ * متن سقف/محدودیت: صفر هیچ‌جا «۰» نوشته نمی‌شود — یعنی نامحدود.
+ */
+function limit_text(int $value, string $unit = 'دستگاه', string $unlimited = 'نامحدود'): string
+{
+    return $value > 0 ? fa_digits($value) . ($unit !== '' ? ' ' . $unit : '') : $unlimited;
+}

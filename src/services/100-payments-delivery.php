@@ -87,7 +87,7 @@ function panel_error_is_duplicate(Throwable $ex): bool
 }
 
 /** نام آزاد روی خود پنل (نه فقط دیتابیس ربات) */
-function panel_free_username(PgPanel $client, int $length = 8): string
+function panel_free_username(PgPanel|RbPanel $client, int $length = 8): string
 {
     for ($try = 0; $try < 6; $try++) {
         $candidate = random_panel_username($length);
@@ -192,7 +192,7 @@ function deliver_panel_order(array $order): array
             . 'در بخش محصول دکمهٔ «🎭 نقش پنل» را بزنید و یکی از نقش‌های خود پنل را انتخاب کنید.'];
     }
     $base = normalize_panel_url((string) $panelRow['url']);
-    $client = new PgPanel($panelRow);
+    $client = panel_client($panelRow);
     $username = '';
     $created = [];
     $lastError = '';
@@ -208,12 +208,23 @@ function deliver_panel_order(array $order): array
         }
         $password = panel_password(set_int('panel_pass_len', 12), $username);
         try {
+            /* گروه ربکا (اگر محصول روی پنل ربکا ساخته شده باشد) اعضایش همین
+               ادمین‌های تحویل‌شده‌اند. */
+            $rbGroup = 0;
+            $groupIds = json_decode((string) ($product['group_ids'] ?? '[]'), true);
+            if (is_array($groupIds) && $groupIds) {
+                $rbGroup = (int) $groupIds[0];
+            }
             $created = $client->create_admin($username, $password, $roleId, [
                 'users_limit' => $userCap,
                 /* مقدار صفر عمداً ارسال نمی‌شود؛ نقش پاسارگارد limit/expire را مالک است. */
                 'data_limit'  => (int) round($dataCapGb * 1024 ** 3),
                 'expire'      => $expireAt,
                 'note'        => (string) $product['name'],
+                /* فقط پنل ربکا این‌ها را می‌خواند؛ پاسارگارد نادیده می‌گیرد. */
+                'ip_limit'    => max(0, (int) ($product['device_limit'] ?? 0)),
+                'speed_limit' => max(0, (int) ($product['speed_limit_mbps'] ?? 0)),
+                'group_id'    => $rbGroup,
             ]);
             $lastError = '';
             $finalName = $username;
@@ -559,7 +570,7 @@ function settle_payment(array $order, string $source = 'wallet', int $adminId = 
         }
         if ($panelRow !== null) {
             try {
-                (new PgPanel($panelRow))->set_admin_users_limit((string) $panel['panel_username'], $cap);
+                (panel_client($panelRow))->set_admin_users_limit((string) $panel['panel_username'], $cap);
             } catch (Throwable $ex) {
                 order_mark((int) $order['id'], 'failed');
                 return [false, 'افزایش سقف روی پنل انجام نشد: ' . $ex->getMessage()

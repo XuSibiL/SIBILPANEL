@@ -1,0 +1,10 @@
+[Unit]
+Description=SIBIL PANEL backup every night at 00:10
+
+[Timer]
+OnCalendar=*-*-* 00:10:00
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

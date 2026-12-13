@@ -165,7 +165,53 @@ function ui_send_reply_menu(int|string $chat, ?int $messageId, string $text,
     if ($messageId !== null && $messageId > 0) {
         Tg::delete($chat, $messageId);
     }
-    Tg::sendWithReply($chat, $text, ui_reply_markup($inlineRows, $placeholder));
+    /* v3.24.0 — صفحهٔ قبلی هم دکمه‌هایش را از دست می‌دهد تا لمس کهنه کار نکند. */
+    ui_screen_retire($chat, $messageId);
+    $newId = Tg::sendWithReply($chat, $text, ui_reply_markup($inlineRows, $placeholder));
+    if ($newId !== null && $newId > 0) {
+        ui_screen_note($chat, $newId);
+    }
+}
+
+/* ─────────── صفحهٔ جاری و «دکمهٔ کهنه» (v3.24.0) ───────────
+ * باگ: وقتی کاربر از کیبورد پایین دکمه می‌زد، پیام صفحهٔ قبلی با همان دکمه‌های
+ * شیشه‌ای سر جایش می‌ماند؛ لمس دوبارهٔ آن دکمه‌های کهنه، کارِ صفحهٔ قبلی را
+ * اجرا می‌کرد («باگ روی دکمهٔ شیشه‌ای»).
+ * راه‌حل: شناسهٔ آخرین صفحه در هر چت نگه داشته می‌شود و پیش از فرستادن صفحهٔ
+ * تازه، دکمه‌های آن برداشته می‌شود (خود پیام می‌ماند). اگر دکمه‌ها داخل پیام
+ * (rich) باشند و برداشتنشان ممکن نباشد، همان صفحهٔ منوی کهنه حذف می‌شود.
+ * هیچ پیامی که محتوا دارد (فایل، رسید، کانفیگ) حذف نمی‌شود. */
+
+function ui_screen_note(int|string $chat, int $messageId, bool $richScreen = false): void
+{
+    if ($messageId <= 0) {
+        return;
+    }
+    $key = (string) $chat;
+    $GLOBALS['ui_screen_msg'][$key]  = $messageId;
+    $GLOBALS['ui_screen_rich'][$key] = $richScreen;
+}
+
+function ui_screen_retire(int|string $chat, ?int $keep = null): void
+{
+    $key  = (string) $chat;
+    $prev = (int) ($GLOBALS['ui_screen_msg'][$key] ?? 0);
+    if ($prev <= 0 || ($keep !== null && $prev === $keep)) {
+        return;
+    }
+    $rich = !empty($GLOBALS['ui_screen_rich'][$key]);
+    unset($GLOBALS['ui_screen_msg'][$key], $GLOBALS['ui_screen_rich'][$key]);
+    if (!$rich) {
+        $result = Tg::call('editMessageReplyMarkup', [
+            'chat_id'      => $chat,
+            'message_id'   => $prev,
+            'reply_markup' => ['inline_keyboard' => []],
+        ]);
+        if ($result !== null && ($result['ok'] ?? false) === true) {
+            return;
+        }
+    }
+    Tg::delete($chat, $prev);
 }
 
 /** آیا این متن، برچسب یکی از دکمه‌های منو است؟ دادهٔ callback را برمی‌گرداند. */
@@ -205,6 +251,8 @@ function ui_text_to_data(int $uid, string $text): string
  */
 function ui_dispatch_text(int $chatId, int $uid, string $data): void
 {
+    /* v3.24.0 — صفحهٔ قبلی با دکمه‌های کهنه نباید زیر پای صفحهٔ تازه بماند. */
+    ui_screen_retire($chatId);
     handle_callback_inner([
         'id'      => '',
         'from'    => ['id' => $uid, 'first_name' => ''],
@@ -240,9 +288,11 @@ function ui_rich_blocks(array $inlineRows): array
                 continue;
             }
             $item = ['text' => $text];
-            /* v3.23.2 — همهٔ دکمه‌های داخل پیام یک رنگِ توپر دارند (آبی)؛
-               قرمز/سبزِ کم‌رنگ همان «دکمهٔ شیشه‌ای» بود که نباید بماند. */
-            $item['style'] = UI_BLUE;
+            /* رنگ دکمهٔ داخل‌پیام: همان رنگِ معناییِ خودش (سبز=روشن/تأیید،
+               قرمز=حذف/لغو، آبی=پیش‌فرض) تا وضعیت هر کلید از رنگش معلوم باشد. */
+            $style = (string) ($button['style'] ?? '');
+            $item['style'] = in_array($style, [UI_GREEN, UI_RED, UI_BLUE], true)
+                ? $style : UI_BLUE;
             if (isset($button['callback_data'])) {
                 $item['callback_data'] = (string) $button['callback_data'];
             } elseif (isset($button['url'])) {
@@ -322,7 +372,8 @@ function ui_rows_rich_safe(array $rows): bool
                 return false;
             }
             $count++;
-            if ($count > 40) {
+            /* تلگرام تا ۶۴ دکمهٔ داخل‌پیام را می‌پذیرد (تست شد: ۴۸ دکمه OK). */
+            if ($count > 64) {
                 return false;
             }
             if (isset($button['copy_text'])) {
@@ -505,9 +556,13 @@ function ui_show_inner(int|string $chat, ?int $messageId, string $html, ?array $
     if (Tg::$dry) {
         /* در تست‌ها و حالت خشک: همان مسیر rich اما بدون تغییر رفتار fallback */
     }
-    if (!Tg::rich($chat, $messageId, ['blocks' => $blocks, 'is_rtl' => true])) {
-        Tg::show($chat, $messageId, $html, $kb);
+    ui_screen_retire($chat, $messageId);
+    $sentId = Tg::rich($chat, $messageId, ['blocks' => $blocks, 'is_rtl' => true]);
+    if ($sentId > 0) {
+        ui_screen_note($chat, $messageId !== null && $messageId > 0 ? $messageId : $sentId, true);
+        return;
     }
+    Tg::show($chat, $messageId, $html, $kb);
 }
 
 /** دکمهٔ کپی → دکمهٔ داخل پیام با callback کوچک `cp:<متن>` */

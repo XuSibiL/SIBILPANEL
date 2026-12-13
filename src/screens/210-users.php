@@ -196,7 +196,7 @@ function screen_find_panel(int|string $chat, ?int $messageId, int $panelId): voi
         . "\n"
         . '📅 تاریخ ساخت: ' . fa_ts((int) ($panel['created_at'] ?? 0)) . "\n"
         . '⌛️ تاریخ انقضا: ' . fa_ts((int) ($panel['expires_at'] ?? 0)) . "\n"
-        . '📱 دستگاه مجاز: ' . fa_digits((int) ($panel['device_limit'] ?? 0)) . "\n"
+        . '📱 دستگاه مجاز: ' . limit_text((int) ($panel['device_limit'] ?? 0)) . "\n"
         . '👥 سقف کاربر (User Limit): ' . fa_digits((int) ($panel['max_users'] ?? 0)) . "\n"
         . '🌐 سرور/نود: ' . $server . "\n"
         . '👤 مالک در تلگرام: ' . $ownerLabel . "\n";
@@ -315,7 +315,7 @@ function admin_panel_user_limit(int $panelId, int $delta): array
     $panelRow = panel_pg_row($panel);
     if ($panelRow !== null) {
         try {
-            (new PgPanel($panelRow))->set_admin_users_limit((string) $panel['panel_username'], $next);
+            (panel_client($panelRow))->set_admin_users_limit((string) $panel['panel_username'], $next);
         } catch (Throwable $ex) {
             $note = "\n⚠️ روی سرور پنل اعمال نشد: " . mb_substr($ex->getMessage(), 0, 120);
         }
@@ -358,7 +358,7 @@ function admin_panel_extend(int $panelId, int $gigs, int $days, int $adminId = 0
             if ((int) ($panel['data_cap'] ?? 0) >= 0) {
                 $fields['data_limit'] = $cap;
             }
-            (new PgPanel($panelRow))->update_admin((string) $panel['panel_username'], $fields);
+            (panel_client($panelRow))->update_admin((string) $panel['panel_username'], $fields);
         } catch (Throwable $ex) {
             $note = "\n⚠️ روی سرور پنل اعمال نشد: " . mb_substr($ex->getMessage(), 0, 120);
         }
@@ -398,7 +398,7 @@ function admin_panel_delete(int $panelId, int $adminId = 0): array
     $apiOk = true;
     if ($panelRow !== null) {
         try {
-            (new PgPanel($panelRow))->delete_admin_with_users($username);
+            (panel_client($panelRow))->delete_admin_with_users($username);
         } catch (Throwable $ex) {
             $apiOk = str_contains($ex->getMessage(), '404');
             if (!$apiOk) {
@@ -1006,12 +1006,12 @@ function screen_settings(int|string $chat, ?int $messageId, string $group = 'hom
               btn('🪪 تنظیمات احراز هویت (KYC)', 'ad:setg:kyc')],
              [btn('💳 درگاه‌های پرداخت', 'ad:pay', null, 'success'),
               btn('🏷 کد تخفیف و دعوت دوستان', 'ad:setg:gift')],
-             [btn('💾 بکاپ و گزارشات', 'ad:setg:data'),
+             [btn('🗄 بکاپ و گزارشات', 'ad:setg:data'),
               btn('👑 تعیین مالک و ادمین‌ها', 'ad:setg:owners')],
              [btn('📱 کنترل دستگاه‌ها', 'ad:setg:devices'),
               btn('🧩 اسلات‌ها', 'ad:slots')],
              [btn('📝 متن دکمه‌های منو', 'ad:setg:texts'),
-              btn('📢 گزارش و پشتیبانی', 'ad:setg:report')],
+              btn('📢 پشتیبانی و کانال', 'ad:setg:report')],
              [btn('⬆️ بروزرسانی ربات', 'ad:upd', null, 'primary')],
              [btn('« بازگشت به مدیریت', 'ad:home', null, 'danger')]]);
         return;
@@ -1041,14 +1041,15 @@ function screen_settings(int|string $chat, ?int $messageId, string $group = 'hom
         /* بکاپ و گزارشات */
         $last = (int) set_get('last_backup_at', '0');
         Tg::show($chat, $messageId,
-            "💾 <b>بکاپ و گزارشات</b>\n" . SEP . "\n"
+            "🗄 <b>بکاپ و گزارشات</b>\n" . SEP . "\n"
             . '📢 گروه گزارشات: ' . (report_ready() ? '✅ تنظیم شده' : '🔴 تنظیم نشده') . "\n"
             . '💾 بکاپ خودکار: ' . (set_bool('backup_on', true) ? '🟢 روشن' : '🔴 خاموش')
             . ' — ساعت ' . fa_digits(max(0, min(23, set_int('backup_at_hour', 0)))) . "\n"
             . '⏱ آخرین بکاپ: ' . fa_ts($last) . "\n" . SEP . "\n"
-            . '<i>بکاپ هر ۲۴ ساعت یک‌بار و فقط داده‌ها است؛ آمادهٔ بازیابی.</i>',
-            [[btn('📢 تنظیم گپ گزارشات', 'ad:report', null, 'success'),
-              btn('💾 بکاپ', 'ad:backup')],
+            . '<i>این تنها جای بکاپ و گزارشات است؛ هر دو از همین‌جا مدیریت می‌شوند.'
+            . ' بکاپ هر ۲۴ ساعت یک‌بار و فقط داده‌ها است.</i>',
+            [[btn('💾 تنظیمات بکاپ', 'ad:backup', null, 'success'),
+              btn('📢 تنظیم گپ گزارشات', 'ad:report')],
              [btn('« تنظیمات', 'ad:setg:home', null, 'danger')]]);
         return;
     }
@@ -1210,15 +1211,17 @@ function screen_backup(int|string $chat, ?int $messageId, string $notice = ''): 
     if ($notice !== '') {
         $text .= "\n\n" . e($notice);
     }
+    /* v3.24.0 — همهٔ کنترل‌ها یک‌جا و بدون دکمهٔ تکراری؛ ورود تنها از
+       «⚙️ تنظیمات ← 🗄 بکاپ و گزارشات» است. */
     Tg::show($chat, $messageId, $text, [
-        [btn('📤 بکاپ فوری', 'ad:backup:now', null, 'success')],
-        [btn($on ? '🔴 خاموش کنید' : '🟢 روشن کنید', 'ad:tgl:backup_on:backup', null,
-            $on ? 'danger' : 'success'),
-         btn('⏰ ساعت بکاپ', 'ad:set:backup_at_hour')],
-        [btn('📢 گروه بکاپ', 'ad:set:backup_chat')],
+        [btn('📤 بکاپ فوری', 'ad:backup:now', null, 'success'),
+         btn($on ? '🔴 خاموش کنید' : '🟢 روشن کنید', 'ad:tgl:backup_on:backup', null,
+            $on ? 'danger' : 'success')],
+        [btn('⏰ ساعت بکاپ', 'ad:set:backup_at_hour'),
+         btn('📢 گروه بکاپ', 'ad:set:backup_chat')],
         [btn(backup_with_env() ? '🔴 بدون فایل تنظیمات' : '🟢 همراه فایل تنظیمات',
             'ad:tgl:backup_env:backup', null, backup_with_env() ? 'danger' : 'success')],
-        [btn('« مدیریت', 'ad:home', null, 'danger')],
+        [btn('« بکاپ و گزارشات', 'ad:setg:data', null, 'danger')],
     ]);
 }
 

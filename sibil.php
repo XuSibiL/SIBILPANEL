@@ -21,7 +21,7 @@
 
 declare(strict_types=1);
 
-const PANEL_VERSION = '3.23.2';
+const PANEL_VERSION = '3.24.0';
 const IRAN_OFFSET   = 3.5 * 3600;
 const DAY           = 86400;
 
@@ -563,6 +563,14 @@ function log_device_guard(string $event, array $context = []): void
     log_to_file('device_guard.log', $line);
 }
 
+
+/**
+ * متن سقف/محدودیت: صفر هیچ‌جا «۰» نوشته نمی‌شود — یعنی نامحدود.
+ */
+function limit_text(int $value, string $unit = 'دستگاه', string $unlimited = 'نامحدود'): string
+{
+    return $value > 0 ? fa_digits($value) . ($unit !== '' ? ' ' . $unit : '') : $unlimited;
+}
 /* 3) Database — same schema as the Python edition */
 
 final class DB
@@ -799,6 +807,22 @@ CREATE TABLE IF NOT EXISTS pg_panels (
     last_error   TEXT,
     created_at   INTEGER NOT NULL,
     category_id  INTEGER
+);
+
+
+CREATE TABLE IF NOT EXISTS rb_roles (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    panel_id     INTEGER NOT NULL,
+    name         TEXT    NOT NULL,
+    role         TEXT    NOT NULL DEFAULT 'standard',
+    permissions  TEXT    NOT NULL DEFAULT '[]',
+    services     TEXT    NOT NULL DEFAULT '[]',
+    users_limit  INTEGER NOT NULL DEFAULT 0,
+    speed_limit  INTEGER NOT NULL DEFAULT 0,
+    ip_limit     INTEGER NOT NULL DEFAULT 0,
+    note         TEXT,
+    active       INTEGER NOT NULL DEFAULT 1,
+    created_at   INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS slots (
@@ -1188,9 +1212,15 @@ function db_bootstrap(): void
                         'per_user_price' => 'INTEGER NOT NULL DEFAULT 0',
                         'min_users' => 'INTEGER NOT NULL DEFAULT 1',
                         'prepaid_amount' => 'INTEGER NOT NULL DEFAULT 0',
+                        'speed_limit_mbps' => 'INTEGER NOT NULL DEFAULT 0',
                         'unlimited_billing_mode' => "TEXT NOT NULL DEFAULT 'legacy'"],
+        'rb_roles' => ['limits' => "TEXT NOT NULL DEFAULT '{}'"],
         'pg_panels' => ['category_id' => 'INTEGER', 'api_key' => 'TEXT',
-                        'dashboard_path' => "TEXT NOT NULL DEFAULT '/dashboard/'"],
+                        'dashboard_path' => "TEXT NOT NULL DEFAULT '/dashboard/'",
+                        /* نوع پنل: pasarguard (کلید API) یا rebecca (یوزرنیم/رمز) */
+                        'kind' => "TEXT NOT NULL DEFAULT 'pasarguard'",
+                        'username' => "TEXT NOT NULL DEFAULT ''",
+                        'password' => "TEXT NOT NULL DEFAULT ''"],
         'discounts' => ['per_user' => 'INTEGER DEFAULT 1', 'first_only' => 'INTEGER DEFAULT 0',
                         'days' => 'INTEGER DEFAULT 30', 'hours' => 'INTEGER DEFAULT 0',
                         'created_at' => 'INTEGER DEFAULT 0',
@@ -1760,8 +1790,16 @@ final class Tg
         if ($kb !== null) {
             $params['reply_markup'] = ['inline_keyboard' => $kb];
         }
+        if ($kb !== null && empty($GLOBALS['panel_kb_locked'])) {
+            /* v3.24.0 — دکمه‌های صفحهٔ قبلی پیش از آمدن صفحهٔ تازه برداشته شوند. */
+            ui_screen_retire($chat);
+        }
         $result = self::call('sendMessage', $params);
-        return (int) ($result['result']['message_id'] ?? 0);
+        $sentId = (int) ($result['result']['message_id'] ?? 0);
+        if ($kb !== null && $sentId > 0) {
+            ui_screen_note($chat, $sentId);
+        }
+        return $sentId;
     }
 
     public static function edit(int|string $chat, int $messageId, string $text, ?array $kb = null): void
@@ -1801,6 +1839,7 @@ final class Tg
             ]);
             if ($result !== null && (($result['ok'] ?? false) === true
                     || str_contains((string) ($result['description'] ?? ''), 'not modified'))) {
+                ui_screen_note($chat, (int) $messageId);
                 return;
             }
         }
@@ -1983,17 +2022,20 @@ final class Tg
     {
         $params = ['chat_id' => $chat, 'text' => $text, 'parse_mode' => 'HTML',
                    'disable_web_page_preview' => true, 'reply_markup' => $replyMarkup];
+        if (empty($GLOBALS['panel_kb_locked'])) {
+            ui_screen_retire($chat);
+        }
         $result = self::call('sendMessage', $params);
         return (int) ($result['result']['message_id'] ?? 0);
     }
 
     /**
      * پیام «rich» — دکمه‌ها داخل خود پیام (Bot API 10.3+, RichBlockButtons).
-     * خروجی true یعنی تلگرام قبول کرد؛ در هر خطایی false برمی‌گردد تا
-     * فراخواننده همان پیام معمولی را بفرستد.
+     * v3.24.0: خروجی شناسهٔ پیام است (۰ یعنی تلگرام قبول نکرد) تا لایهٔ UI
+     * بداند کدام پیام را باید «بازنشسته» کند؛ هر مقدار مثبت = موفق.
      */
     public static function rich(int|string $chat, ?int $messageId, array $richMessage,
-                                ?array $inlineRows = null): bool
+                                ?array $inlineRows = null): int
     {
         $params = ['chat_id' => $chat, 'rich_message' => $richMessage, 'parse_mode' => 'HTML',
                    'disable_web_page_preview' => true];
@@ -2010,7 +2052,7 @@ final class Tg
             $result = self::call('editMessageText', $edit);
             if ($result !== null && (($result['ok'] ?? false) === true
                     || str_contains((string) ($result['description'] ?? ''), 'not modified'))) {
-                return true;
+                return $messageId;
             }
             $first = false;
         }
@@ -2018,7 +2060,7 @@ final class Tg
         unset($send['parse_mode']);
         $result = self::call('sendRichMessage', $send);
         if ($result !== null && (($result['ok'] ?? false) === true)) {
-            return true;
+            return (int) ($result['result']['message_id'] ?? 0);
         }
         $description = (string) ($result['description'] ?? '');
         if ($first || $description !== '') {
@@ -2030,7 +2072,7 @@ final class Tg
                 set_put('ui_rich_buttons', '0');   // یک بار بس است؛ دیگر تلاش نمی‌کنیم
             }
         }
-        return false;
+        return 0;
     }
 
     /** سنجاق / لغو سنجاق پیام در چت کاربر */
@@ -2602,6 +2644,12 @@ function kb_ensure_back(?array $rows): ?array
     $scope = kb_page_scope($rows);
     $backData = $scope === 'ad' ? 'nav:back:ad' : 'nav:back';
 
+    /* صفحه‌هایی که «بازگشت» را خودشان داخل پیام گذاشته‌اند (مثل نقش‌های ربکا)
+       دست‌نخورده می‌مانند تا هیچ دکمه‌ای حذف نشود. */
+    if (!empty($GLOBALS['kb_keep_back'])) {
+        return $rows;
+    }
+
     /* پنل مدیریت: پایین هر صفحه دقیقاً یک ردیف بازگشت با دو دکمه —
        یکی مستقیم به خانهٔ پنل مدیریت، یکی دقیقاً یک قدم عقب.
        دکمه‌های بازگشتِ خودِ صفحه (ad:home / nav:back / 🔙 / « ) جمع می‌شوند
@@ -2924,7 +2972,53 @@ function ui_send_reply_menu(int|string $chat, ?int $messageId, string $text,
     if ($messageId !== null && $messageId > 0) {
         Tg::delete($chat, $messageId);
     }
-    Tg::sendWithReply($chat, $text, ui_reply_markup($inlineRows, $placeholder));
+    /* v3.24.0 — صفحهٔ قبلی هم دکمه‌هایش را از دست می‌دهد تا لمس کهنه کار نکند. */
+    ui_screen_retire($chat, $messageId);
+    $newId = Tg::sendWithReply($chat, $text, ui_reply_markup($inlineRows, $placeholder));
+    if ($newId !== null && $newId > 0) {
+        ui_screen_note($chat, $newId);
+    }
+}
+
+/* ─────────── صفحهٔ جاری و «دکمهٔ کهنه» (v3.24.0) ───────────
+ * باگ: وقتی کاربر از کیبورد پایین دکمه می‌زد، پیام صفحهٔ قبلی با همان دکمه‌های
+ * شیشه‌ای سر جایش می‌ماند؛ لمس دوبارهٔ آن دکمه‌های کهنه، کارِ صفحهٔ قبلی را
+ * اجرا می‌کرد («باگ روی دکمهٔ شیشه‌ای»).
+ * راه‌حل: شناسهٔ آخرین صفحه در هر چت نگه داشته می‌شود و پیش از فرستادن صفحهٔ
+ * تازه، دکمه‌های آن برداشته می‌شود (خود پیام می‌ماند). اگر دکمه‌ها داخل پیام
+ * (rich) باشند و برداشتنشان ممکن نباشد، همان صفحهٔ منوی کهنه حذف می‌شود.
+ * هیچ پیامی که محتوا دارد (فایل، رسید، کانفیگ) حذف نمی‌شود. */
+
+function ui_screen_note(int|string $chat, int $messageId, bool $richScreen = false): void
+{
+    if ($messageId <= 0) {
+        return;
+    }
+    $key = (string) $chat;
+    $GLOBALS['ui_screen_msg'][$key]  = $messageId;
+    $GLOBALS['ui_screen_rich'][$key] = $richScreen;
+}
+
+function ui_screen_retire(int|string $chat, ?int $keep = null): void
+{
+    $key  = (string) $chat;
+    $prev = (int) ($GLOBALS['ui_screen_msg'][$key] ?? 0);
+    if ($prev <= 0 || ($keep !== null && $prev === $keep)) {
+        return;
+    }
+    $rich = !empty($GLOBALS['ui_screen_rich'][$key]);
+    unset($GLOBALS['ui_screen_msg'][$key], $GLOBALS['ui_screen_rich'][$key]);
+    if (!$rich) {
+        $result = Tg::call('editMessageReplyMarkup', [
+            'chat_id'      => $chat,
+            'message_id'   => $prev,
+            'reply_markup' => ['inline_keyboard' => []],
+        ]);
+        if ($result !== null && ($result['ok'] ?? false) === true) {
+            return;
+        }
+    }
+    Tg::delete($chat, $prev);
 }
 
 /** آیا این متن، برچسب یکی از دکمه‌های منو است؟ دادهٔ callback را برمی‌گرداند. */
@@ -2964,6 +3058,8 @@ function ui_text_to_data(int $uid, string $text): string
  */
 function ui_dispatch_text(int $chatId, int $uid, string $data): void
 {
+    /* v3.24.0 — صفحهٔ قبلی با دکمه‌های کهنه نباید زیر پای صفحهٔ تازه بماند. */
+    ui_screen_retire($chatId);
     handle_callback_inner([
         'id'      => '',
         'from'    => ['id' => $uid, 'first_name' => ''],
@@ -2999,9 +3095,11 @@ function ui_rich_blocks(array $inlineRows): array
                 continue;
             }
             $item = ['text' => $text];
-            /* v3.23.2 — همهٔ دکمه‌های داخل پیام یک رنگِ توپر دارند (آبی)؛
-               قرمز/سبزِ کم‌رنگ همان «دکمهٔ شیشه‌ای» بود که نباید بماند. */
-            $item['style'] = UI_BLUE;
+            /* رنگ دکمهٔ داخل‌پیام: همان رنگِ معناییِ خودش (سبز=روشن/تأیید،
+               قرمز=حذف/لغو، آبی=پیش‌فرض) تا وضعیت هر کلید از رنگش معلوم باشد. */
+            $style = (string) ($button['style'] ?? '');
+            $item['style'] = in_array($style, [UI_GREEN, UI_RED, UI_BLUE], true)
+                ? $style : UI_BLUE;
             if (isset($button['callback_data'])) {
                 $item['callback_data'] = (string) $button['callback_data'];
             } elseif (isset($button['url'])) {
@@ -3081,7 +3179,8 @@ function ui_rows_rich_safe(array $rows): bool
                 return false;
             }
             $count++;
-            if ($count > 40) {
+            /* تلگرام تا ۶۴ دکمهٔ داخل‌پیام را می‌پذیرد (تست شد: ۴۸ دکمه OK). */
+            if ($count > 64) {
                 return false;
             }
             if (isset($button['copy_text'])) {
@@ -3264,9 +3363,13 @@ function ui_show_inner(int|string $chat, ?int $messageId, string $html, ?array $
     if (Tg::$dry) {
         /* در تست‌ها و حالت خشک: همان مسیر rich اما بدون تغییر رفتار fallback */
     }
-    if (!Tg::rich($chat, $messageId, ['blocks' => $blocks, 'is_rtl' => true])) {
-        Tg::show($chat, $messageId, $html, $kb);
+    ui_screen_retire($chat, $messageId);
+    $sentId = Tg::rich($chat, $messageId, ['blocks' => $blocks, 'is_rtl' => true]);
+    if ($sentId > 0) {
+        ui_screen_note($chat, $messageId !== null && $messageId > 0 ? $messageId : $sentId, true);
+        return;
     }
+    Tg::show($chat, $messageId, $html, $kb);
 }
 
 /** دکمهٔ کپی → دکمهٔ داخل پیام با callback کوچک `cp:<متن>` */
@@ -5128,7 +5231,7 @@ final class PgPanel
 
     /**
      * آمار سیستم پنل: نسخه، RAM سرور، CPU و تعداد کاربران.
-     * PasarGuard/Marzban: GET /api/system — اگر نبود، خروجی خالی برمی‌گردد.
+     * PasarGuard: GET /api/system — اگر نبود، خروجی خالی برمی‌گردد.
      */
     public function system_info(): array
     {
@@ -5168,11 +5271,13 @@ function panel_test(array $row): array
 {
     $started = microtime(true);
     try {
-        $client = new PgPanel($row);
+        $client = panel_client($row);
         $me = $client->me();
         $who = (string) ($me['username'] ?? ($row['username'] ?? ''));
         $lines = ['اتصال برقرار شد — ادمین «' . $who . '»'];
-        $lines[] = 'روش اتصال: 🔑 API Key';
+        $lines[] = 'روش اتصال: 🔑 API Key'
+            . (panel_kind($row) === 'rebecca' && $client->auth_mode() !== 'api_key'
+                ? ' (حالت قدیمی یوزرنیم/رمز)' : '');
         try {
             $roles = $client->roles();
             $lines[] = 'نقش‌ها: ' . count($roles) . ' عدد';
@@ -5186,6 +5291,23 @@ function panel_test(array $row): array
             $lines[] = 'گروه‌ها: ' . count($groups) . ' عدد';
         } catch (Throwable $ex) {
             $lines[] = 'گروه‌ها خوانده نشد';
+        }
+        /* ربکا API «کاربر آنلاین» ندارد؛ برایش سرویس‌های پنل را نشان می‌دهیم
+           تا همان لحظهٔ ورود معلوم شود اتصال واقعاً کار می‌کند. */
+        if (panel_kind($row) === 'rebecca') {
+            try {
+                $svc = $client->services();
+                $lines[] = 'سرویس‌های پنل: ' . fa_digits(count($svc)) . ' عدد';
+            } catch (Throwable $ex) {
+                $lines[] = 'سرویس‌ها خوانده نشد: ' . mb_substr($ex->getMessage(), 0, 60);
+            }
+            $ms0 = (int) round((microtime(true) - $started) * 1000);
+            $lines[] = 'زمان پاسخ: ' . fa_digits($ms0) . ' میلی‌ثانیه';
+            if (!empty($row['id'])) {
+                DB::exec('UPDATE pg_panels SET last_ok_at=?, last_error=NULL WHERE id=?',
+                    [now_ts(), (int) $row['id']]);
+            }
+            return [true, implode("\n", $lines)];
         }
         /* این probe فقط خواندنی است و روشن می‌کند آیا همین API key واقعاً می‌تواند
            کاربران هر پنل را ببیند و اتصال زندهٔ node را بخواند یا نه. */
@@ -5216,6 +5338,1234 @@ function panel_test(array $row): array
     }
 }
 
+/* 8.1) Rebecca panel — client + helpers
+ *
+ * ربات دو نوع پنل می‌فروشد:
+ *   • pasarguard  → همان مسیر قدیمی، بدون هیچ تغییری (کلید API)
+ *   • rebecca     → ورود با یوزرنیم/پسورد و توکن Bearer
+ *
+ * تفاوت مهم: پنل Rebecca «نقش مدیر» (admin-role) به شکل پاسارگارد ندارد؛
+ * ادمین با یک دیکشنری permissions ساخته می‌شود. بنابراین نقش‌ها را خودِ ربات
+ * نگه می‌دارد (جدول rb_roles): یک نام + مجموعهٔ دسترسی‌ها + سرویس‌های مجاز +
+ * سقف سرعت/آی‌پی. این همان «نقش»ی است که هنگام ساخت محصول انتخاب می‌شود و
+ * هنگام تحویل، مستقیم به ادمینِ ساخته‌شده در پنل تبدیل می‌شود.
+ */
+
+/** نوع پنل: pasarguard | rebecca */
+function panel_kind(array $row): string
+{
+    $kind = strtolower(trim((string) ($row['kind'] ?? '')));
+    return $kind === 'rebecca' ? 'rebecca' : 'pasarguard';
+}
+
+/** کارخانهٔ کلاینت پنل — تنها جایی که نوع پنل تعیین می‌شود. */
+/**
+ * تبدیل زمانِ رشته‌ای/عددیِ پنل به epoch.
+ * رشته‌های بدون تایم‌زون (مثل online_at ربکا) UTC فرض می‌شوند تا مقایسه با
+ * ساعت خودِ پنل درست بماند، حتی اگر تایم‌زون سرور ربات چیز دیگری باشد.
+ */
+function panel_datetime_ts(mixed $value): int
+{
+    if ($value === null || $value === '') {
+        return 0;
+    }
+    if (is_numeric($value)) {
+        $ts = (int) $value;
+        return $ts > 100000000000 ? intdiv($ts, 1000) : max(0, $ts);
+    }
+    $text = trim((string) $value);
+    if ($text === '') {
+        return 0;
+    }
+    $hasZone = (bool) preg_match('/(Z|[+-]\d{2}:?\d{2})$/i', $text);
+    $ts = strtotime($hasZone ? $text : $text . ' UTC');
+    return $ts === false ? 0 : (int) $ts;
+}
+
+function panel_client(array $row): PgPanel|RbPanel
+{
+    return panel_kind($row) === 'rebecca' ? new RbPanel($row) : new PgPanel($row);
+}
+
+function panel_client_from_id(int $id): PgPanel|RbPanel
+{
+    $row = DB::one('SELECT * FROM pg_panels WHERE id=?', [$id]);
+    if ($row === null) {
+        throw new PanelError('panel not found');
+    }
+    return panel_client($row);
+}
+
+function panel_client_default(): PgPanel|RbPanel|null
+{
+    $row = DB::one('SELECT * FROM pg_panels WHERE active=1 ORDER BY is_default DESC, id LIMIT 1');
+    return $row === null ? null : panel_client($row);
+}
+
+/** آیا این پنل API نقش (admin-role) دارد؟ پاسارگارد دارد، ربکا ندارد. */
+function panel_has_roles(array $row): bool
+{
+    return panel_kind($row) !== 'rebecca';
+}
+
+/* ---------------------------------------------------------------- rb roles */
+
+/** نقش‌های تعریف‌شده برای یک پنل ربکا (خالی برای پنل پاسارگارد). */
+function rb_roles_all(int $panelId): array
+{
+    if ($panelId <= 0) {
+        return [];
+    }
+    return DB::all('SELECT * FROM rb_roles WHERE panel_id=? AND active=1 ORDER BY id', [$panelId]);
+}
+
+function rb_role_get(int $roleId): ?array
+{
+    if ($roleId <= 0) {
+        return null;
+    }
+    return DB::one('SELECT * FROM rb_roles WHERE id=?', [$roleId]);
+}
+
+/**
+ * کاتالوگ رسمی دسترسی‌های ربکا — همان پنج گروهی که در پنل هست
+ * (users / admin_management / sections / self_permissions / sudo).
+ * کلید = مسیر نقطه‌ای، مقدار = [برچسب فارسی، گروه].
+ */
+function rb_permission_catalog(): array
+{
+    /* [نام کامل برای متن، گروه، نام کوتاهِ دکمه] */
+    return [
+        /* کاربران */
+        'users.create'                  => ['ساخت کاربر', 'users', 'ساخت کاربر'],
+        'users.delete'                  => ['حذف کاربر', 'users', 'حذف کاربر'],
+        'users.reset_usage'             => ['ریست مصرف', 'users', 'ریست مصرف'],
+        'users.periodic_usage_reset'    => ['ریست دوره‌ای', 'users', 'ریست دوره‌ای'],
+        'users.revoke'                  => ['لغو لینک', 'users', 'لغو لینک'],
+        'users.create_on_hold'          => ['کاربر معلق', 'users', 'کاربر معلق'],
+        'users.allow_unlimited_data'    => ['حجم نامحدود', 'users', 'حجم نامحدود'],
+        'users.allow_unlimited_expire'  => ['انقضای نامحدود', 'users', 'انقضا نامحدود'],
+        'users.allow_next_plan'         => ['پلن بعدی', 'users', 'پلن بعدی'],
+        'users.advanced_actions'        => ['عملیات پیشرفته', 'users', 'عملیات پیشرفته'],
+        'users.set_flow'                => ['تنظیم فلو', 'users', 'تنظیم فلو'],
+        'users.allow_custom_key'        => ['کلید سفارشی', 'users', 'کلید سفارشی'],
+        'users.manage_speed_limit'      => ['مدیریت سرعت', 'users', 'مدیریت سرعت'],
+        'users.manage_ip_limit'         => ['مدیریت IP', 'users', 'مدیریت IP'],
+        /* مدیریت ادمین‌ها */
+        'admin_management.can_view'     => ['مشاهدهٔ ادمین‌ها', 'admin_management', 'مشاهده ادمین'],
+        'admin_management.can_edit'     => ['ساخت یا ویرایش ادمین‌ها', 'admin_management', 'ساخت ادمین'],
+        'admin_management.can_manage_sudo' => ['مدیریت ادمین‌های سودو', 'admin_management', 'مدیریت سودو'],
+        'admin_management.manage_sessions' => ['مدیریت سشن‌های ادمین‌ها', 'admin_management', 'سشن ادمین‌ها'],
+        'admin_management.manage_2fa'   => ['مدیریت احراز دوعاملی ادمین‌ها', 'admin_management', '2FA ادمین‌ها'],
+        /* بخش‌ها */
+        'sections.usage'                => ['بخش مصرف', 'sections', 'بخش مصرف'],
+        'sections.admins'               => ['بخش مدیران', 'sections', 'بخش مدیران'],
+        'sections.services'             => ['بخش سرویس‌ها', 'sections', 'بخش سرویس‌ها'],
+        'sections.hosts'                => ['بخش هاست‌ها', 'sections', 'بخش هاست‌ها'],
+        'sections.nodes'                => ['بخش نودها', 'sections', 'بخش نودها'],
+        'sections.integrations'         => ['بخش یکپارچه‌سازی', 'sections', 'یکپارچه‌سازی'],
+        'sections.xray'                 => ['بخش Xray', 'sections', 'بخش Xray'],
+        /* دسترسی‌های شخصی */
+        'self_permissions.self_myaccount' => ['دسترسی به حساب من', 'self_permissions', 'حساب من'],
+        'self_permissions.self_change_password' => ['تغییر رمز عبور خود', 'self_permissions', 'تغییر رمز'],
+        'self_permissions.self_api_keys' => ['مدیریت کلیدهای API خود', 'self_permissions', 'کلید API'],
+        'self_permissions.self_sessions' => ['مدیریت سشن‌های ورود خود', 'self_permissions', 'سشن‌های من'],
+        'self_permissions.self_2fa'      => ['مدیریت احراز دوعاملی خود', 'self_permissions', '2FA من'],
+        'self_permissions.self_placeholders' => ['مدیریت پلیس‌هولدرها', 'self_permissions', 'پلیس‌هولدر'],
+        /* دسترسی‌های سودو */
+        'sudo.nodes'                    => ['عملیات نودها', 'sudo', 'عملیات نودها'],
+        'sudo.xray'                     => ['هستهٔ Xray و اینباندها', 'sudo', 'Xray و اینباند'],
+        'sudo.settings'                 => ['تنظیمات پنل', 'sudo', 'تنظیمات پنل'],
+        'sudo.subscriptions'            => ['تنظیمات سابسکریپشن', 'sudo', 'سابسکریپشن'],
+        'sudo.backups'                  => ['عملیات پشتیبان‌گیری', 'sudo', 'پشتیبان‌گیری'],
+        'sudo.maintenance'              => ['عملیات نگهداری', 'sudo', 'نگهداری'],
+        'sudo.phpmyadmin'               => ['phpMyAdmin', 'sudo', 'phpMyAdmin'],
+        'sudo.notes'                    => ['یادداشت روی ادمین/هاست/اینباند', 'sudo', 'یادداشت‌ها'],
+    ];
+}
+
+/** برچسب کوتاه دکمهٔ یک دسترسی. */
+function rb_perm_short(string $code): string
+{
+    $map = rb_permission_catalog();
+    return (string) ($map[$code][2] ?? $map[$code][0] ?? $code);
+}
+
+/**
+ * محدودیت‌های عددیِ سطحِ ادمین (همان چهار فیلدی که در پنل ربکا خالی می‌گذاری).
+ * کلیدِ نقطه‌ای چون در همان ساختار permissions می‌نشیند.
+ */
+function rb_admin_limit_catalog(): array
+{
+    return [
+        'users.max_data_limit_per_user' => ['بیشترین حجم هر کاربر', 'GB', 100000],
+        'users.min_data_limit_per_user' => ['کمترین حجم هر کاربر', 'GB', 100000],
+        'users.max_speed_limit_per_user' => ['بیشترین سقف سرعت', 'Mbps', 10000],
+        'users.max_ip_limit_per_user'   => ['بیشترین تعداد IP', 'دستگاه', 1000],
+    ];
+}
+
+/** گروه‌های دسترسی — یکی‌یکی در ویرایشگر نمایش داده می‌شوند. */
+function rb_permission_groups(): array
+{
+    return [
+        'users'             => ['👤 کاربران', 'users'],
+        'admin_management'  => ['🛡 مدیریت ادمین‌ها', 'admin_management'],
+        'sections'          => ['🧩 بخش‌ها', 'sections'],
+        'self_permissions'  => ['🙋 دسترسی‌های شخصی', 'self_permissions'],
+        'sudo'              => ['⚙️ دسترسی‌های سودو', 'sudo'],
+    ];
+}
+
+/** کلیدهای هر گروه، به ترتیبِ کاتالوگ. */
+function rb_group_keys(string $group): array
+{
+    $keys = [];
+    foreach (rb_permission_catalog() as $key => $meta) {
+        if ($meta[1] === $group) {
+            $keys[] = $key;
+        }
+    }
+    return $keys;
+}
+
+/**
+ * نقش‌های آمادهٔ خودِ ربکا؛ کلیدها دقیقاً از خود پنل خوانده شده‌اند
+ * (standard / sudo / full_access).
+ */
+function rb_base_presets(): array
+{
+    /* «حذف کاربر» و «ریست مصرف» در همهٔ نقش‌های آماده روشن‌اند: پنل هم موقع
+       ساختن ادمین با این نقش‌ها همین دو را روشن می‌دهد (تصمیم صاحب پنل). */
+    $standard = ['users.create', 'users.delete', 'users.reset_usage',
+        'users.periodic_usage_reset', 'users.revoke',
+        'users.create_on_hold', 'users.allow_unlimited_data', 'users.allow_unlimited_expire',
+        'users.allow_next_plan', 'users.advanced_actions', 'users.manage_speed_limit',
+        'users.manage_ip_limit', 'sections.hosts', 'self_permissions.self_2fa',
+        'self_permissions.self_api_keys', 'self_permissions.self_change_password',
+        'self_permissions.self_myaccount', 'self_permissions.self_sessions'];
+    $sudo = array_merge($standard, ['users.set_flow',
+        'users.allow_custom_key', 'admin_management.can_view', 'admin_management.can_edit',
+        'sections.usage', 'sections.admins', 'sections.services', 'sections.nodes',
+        'sections.integrations', 'sections.xray', 'self_permissions.self_placeholders',
+        'sudo.nodes', 'sudo.xray', 'sudo.settings', 'sudo.subscriptions', 'sudo.backups',
+        'sudo.maintenance', 'sudo.phpmyadmin', 'sudo.notes']);
+    return [
+        'standard'    => ['label' => 'معمولی', 'emoji' => '👤',
+            'note' => 'نقش شخصی — کاربر عادی می‌سازد و مدیریت می‌کند.', 'keys' => $standard],
+        'sudo'        => ['label' => 'سودو', 'emoji' => '🛡',
+            'note' => 'دستیار مدیر — ادمین‌ها، سرویس‌ها، نودها و تنظیمات را می‌بیند.',
+            'keys' => $sudo],
+        'full_access' => ['label' => 'دسترسی کامل', 'emoji' => '👑',
+            'note' => 'مالکِ پنل — همهٔ دسترسی‌ها.', 'keys' => array_keys(rb_permission_catalog())],
+    ];
+}
+
+/**
+ * ماتریس دسترسیِ «نقش اصلی» را از خودِ پنل می‌خواند (نه از عکس و نه از حافظه):
+ * یک ادمین موقت با همان نقش و بدون permissions ساخته می‌شود، ماتریسش خوانده
+ * و ادمین پاک می‌شود؛ نتیجه ۱۲ ساعت کش می‌شود.
+ *
+ * @return string[] کلیدهای نقطه‌ایِ روشن ([] یعنی نشد — از پیش‌فرض استفاده کن)
+ */
+function rb_panel_role_template(int $panelId, string $base, bool $force = false): array
+{
+    $catalog = rb_permission_catalog();
+    if (!isset(rb_base_presets()[$base])) {
+        return [];
+    }
+    if ($base === 'full_access') {
+        /* ساختِ ادمین full_access و پاک‌کردنش با API ممکن نیست (۴۰۳)؛ خودِ
+           تعریفِ این نقش «همهٔ ۴۰ دسترسی» است. */
+        return array_keys($catalog);
+    }
+    $cacheKey = 'rb_tpl_' . $panelId;
+    $cache = json_decode((string) set_get($cacheKey, '{}'), true);
+    if (!is_array($cache)) {
+        $cache = [];
+    }
+    $stamp = (int) ($cache['ts'] ?? 0);
+    if (!$force && $stamp > 0 && (now_ts() - $stamp) < 43200
+        && !empty($cache['keys'][$base]) && is_array($cache['keys'][$base])) {
+        return rb_role_force_on(array_values(
+            array_intersect((array) $cache['keys'][$base], array_keys($catalog))));
+    }
+    $row = DB::one('SELECT * FROM pg_panels WHERE id=?', [$panelId]);
+    if ($row === null || panel_kind($row) !== 'rebecca') {
+        return [];
+    }
+    $panel = new RbPanel($row);
+    $username = 'sibtpl' . substr((string) mt_rand(100000, 999999), 0, 6);
+    $password = 'T' . bin2hex(random_bytes(5)) . '!9a';
+    $keys = [];
+    try {
+        $panel->raw('POST', '/api/admin', ['username' => $username, 'password' => $password,
+            'role' => $base, 'status' => 'active']);
+        $info = $panel->admin_info($username);
+        $perms = (array) ($info['permissions'] ?? []);
+        foreach ($perms as $group => $fields) {
+            if (!is_array($fields)) {
+                continue;
+            }
+            foreach ($fields as $field => $value) {
+                if ($value === true) {
+                    $keys[] = $group . '.' . $field;
+                }
+            }
+        }
+        $keys = array_values(array_intersect($keys, array_keys($catalog)));
+    } catch (Throwable $ex) {
+        log_line('warning', 'rb role template ' . $base . ' failed: ' . $ex->getMessage());
+    } finally {
+        if ($keys !== []) {
+            try {
+                $panel->delete_admin_by_username($username);
+            } catch (Throwable $ex) {
+                log_line('warning', 'rb role template cleanup: ' . $ex->getMessage());
+                try {
+                    $panel->update_admin($username, ['role' => 'standard']);
+                    $panel->delete_admin_by_username($username);
+                } catch (Throwable $ex2) {
+                    try {
+                        $panel->raw('POST', '/api/admin/' . rawurlencode($username) . '/disable');
+                    } catch (Throwable $ex3) {
+                        log_line('error', 'rb role template left behind: ' . $username);
+                    }
+                }
+            }
+        }
+    }
+    if ($keys === []) {
+        return [];
+    }
+    $keys = rb_role_force_on($keys);
+    $cache['keys'] = is_array($cache['keys'] ?? null) ? $cache['keys'] : [];
+    $cache['keys'][$base] = $keys;
+    $cache['ts'] = now_ts();
+    set_put($cacheKey, json_encode($cache, JSON_UNESCAPED_UNICODE));
+    set_put('rb_tpl_stamp_' . $panelId, (string) now_ts());
+    return $keys;
+}
+
+/**
+ * دو دسترسی‌ای که در همهٔ نقش‌های آماده همیشه روشن‌اند: «حذف کاربر» و
+ * «ریست مصرف». (پنل هم موقع ساخت ادمین با نقش آماده همین دو را روشن می‌دهد.)
+ */
+function rb_role_force_on(array $keys): array
+{
+    foreach (['users.delete', 'users.reset_usage'] as $always) {
+        if (!in_array($always, $keys, true)) {
+            $keys[] = $always;
+        }
+    }
+    /* ترتیب را بر اساس کاتالوگ یکدست کن */
+    $order = array_keys(rb_permission_catalog());
+    $keys = array_values(array_intersect($order, $keys));
+    return $keys;
+}
+
+/**
+ * کدام بخش‌ها و کلیدها برای هر نقش «قابل تنظیم» است.
+ * ربکا: دسترسی‌های ادمین‌ها و سودو مالِ نقش سودو/دسترسی کامل است؛ نقش معمولی
+ * اصلاً چنین کلیدهایی ندارد. پس فقط کلیدهای خودِ همان نقش نشان داده می‌شوند.
+ */
+function rb_role_allowed_groups(string $base): array
+{
+    if ($base === 'standard') {
+        return ['users', 'sections', 'self_permissions'];
+    }
+    return array_keys(rb_permission_groups());
+}
+
+/** آیا این نقش اجازهٔ داشتن/تنظیم این کلید را دارد؟ */
+function rb_role_allows_key(string $base, string $key): bool
+{
+    if ($base === 'full_access') {
+        return true;
+    }
+    if ($base === 'standard') {
+        return in_array((string) strstr($key, '.', true), ['users', 'sections', 'self_permissions'], true);
+    }
+    /* سودو: مدیریت ادمین‌ها فقط دیدن و ویرایش — سه کلید مدیریت سودو/سشن/۲FA
+       مخصوص دسترسی کامل است. */
+    if (str_starts_with($key, 'admin_management.')) {
+        return in_array(substr($key, strlen('admin_management.')), ['can_view', 'can_edit'], true);
+    }
+    return true;
+}
+
+/** فیلتر یک لیست کلید بر اساس نقش. */
+function rb_role_filter_keys(string $base, array $keys): array
+{
+    $out = [];
+    foreach ($keys as $key) {
+        $key = (string) $key;
+        if (rb_role_allows_key($base, $key)) {
+            $out[] = $key;
+        }
+    }
+    return array_values(array_unique($out));
+}
+
+/** کلیدهای یک بخش که برای این نقش قابل تنظیم است. */
+function rb_role_section_keys(string $base, string $group): array
+{
+    if (!in_array($group, rb_role_allowed_groups($base), true)) {
+        return [];
+    }
+    return rb_role_filter_keys($base, rb_group_keys($group));
+}
+
+/** کلیدهای مؤثر یک نقش آماده: اول از پنل، بعد پیش‌فرض داخلی. */
+function rb_role_template_keys(int $panelId, string $base): array
+{
+    $fromPanel = rb_panel_role_template($panelId, $base);
+    $keys = $fromPanel !== [] ? $fromPanel : rb_preset_keys($base);
+    return rb_role_filter_keys($base, $keys);
+}
+
+/** کلیدهای یک نقش آماده. */
+function rb_preset_keys(string $base): array
+{
+    $all = rb_base_presets();
+    return $all[$base]['keys'] ?? $all['standard']['keys'];
+}
+
+/** برچسب فارسی نقش آماده. */
+function rb_base_label(string $base): string
+{
+    $all = rb_base_presets();
+    $meta = $all[$base] ?? $all['standard'];
+    return $meta['emoji'] . ' ' . $meta['label'];
+}
+
+/** دیکشنری permissions از روی نقش ذخیره‌شده (کلیدهای نقطه‌ای → ساختار تودرتو). */
+function rb_permissions_build(array $keys): array
+{
+    $perms = [];
+    foreach ($keys as $path) {
+        $parts = explode('.', (string) $path);
+        if (count($parts) !== 2) {
+            continue;
+        }
+        $perms[$parts[0]][$parts[1]] = true;
+    }
+    /* ساختار پایه همیشه هست تا پنل خطای «permissions نامعتبر» ندهد.
+       گروه خالی باید آبجکت {} برود، نه آراِی [] — وگرنه ربکا ۴۲۲ می‌دهد. */
+    foreach (['users', 'admin_management', 'sections', 'self_permissions', 'sudo'] as $group) {
+        $perms[$group] = !empty($perms[$group]) ? (array) $perms[$group] : new stdClass();
+    }
+    return $perms;
+}
+
+function rb_role_service_ids(array $role): array
+{
+    $raw = json_decode((string) ($role['services'] ?? '[]'), true);
+    if (!is_array($raw)) {
+        return [];
+    }
+    $ids = [];
+    foreach ($raw as $id) {
+        $ids[] = (int) $id;
+    }
+    return array_values(array_filter($ids, static fn (int $i): bool => $i > 0));
+}
+
+function rb_role_permission_keys(array $role): array
+{
+    $raw = json_decode((string) ($role['permissions'] ?? '[]'), true);
+    return is_array($raw) ? array_values(array_map('strval', $raw)) : [];
+}
+
+/** لیست سرویس‌های پنل برای انتخاب در نقش (کش کوتاه‌عمر برای هر پنل). */
+function rb_panel_services(array $panelRow): array
+{
+    $key = 'rb_services_' . (int) ($panelRow['id'] ?? 0);
+    if (isset($GLOBALS[$key]) && is_array($GLOBALS[$key])) {
+        return $GLOBALS[$key];
+    }
+    try {
+        $client = panel_client($panelRow);
+        $list = $client instanceof RbPanel ? $client->services() : [];
+    } catch (Throwable $ex) {
+        log_line('warning', 'rb services failed: ' . $ex->getMessage());
+        return [];
+    }
+    $GLOBALS[$key] = $list;
+    return $list;
+}
+
+/* ------------------------------------------------------------------ client */
+
+final class RbPanel
+{
+    private array $row;
+    private ?string $token = null;
+    private int $tokenAt = 0;
+
+    public function __construct(array $row)
+    {
+        $this->row = $row;
+    }
+
+    public function row(): array
+    {
+        return $this->row;
+    }
+
+    public function name(): string
+    {
+        return (string) ($this->row['name'] ?? 'rebecca');
+    }
+
+    public function auth_mode(): string
+    {
+        return $this->apiKey() !== '' ? 'api_key' : 'password';
+    }
+
+    /** کلید API رسمی ربکا (rk_…) از ستون api_key خوانده می‌شود. */
+    public function apiKey(): string
+    {
+        return trim((string) ($this->row['api_key'] ?? ''));
+    }
+
+    public function has_key(): bool
+    {
+        return $this->apiKey() !== ''
+            || ($this->username() !== '' && $this->password() !== '');
+    }
+
+    public function username(): string
+    {
+        return trim((string) ($this->row['username'] ?? ''));
+    }
+
+    public function password(): string
+    {
+        return (string) ($this->row['password'] ?? '');
+    }
+
+    public function base(): string
+    {
+        return normalize_panel_url((string) ($this->row['url'] ?? ''));
+    }
+
+    public static function from_id(int $id): self
+    {
+        $row = DB::one('SELECT * FROM pg_panels WHERE id=?', [$id]);
+        if ($row === null) {
+            throw new PanelError('panel not found');
+        }
+        return new self($row);
+    }
+
+    public static function default_panel(): ?self
+    {
+        $row = DB::one('SELECT * FROM pg_panels WHERE active=1 ORDER BY is_default DESC, id LIMIT 1');
+        return $row === null ? null : new self($row);
+    }
+
+    /** احراز هویت: کلید API رسمی (rk_…)؛ فقط برای پنل‌های قدیمی، JWT یوزرنیم/رمز. */
+    public function login(bool $force = false): void
+    {
+        if ($this->apiKey() !== '') {
+            $this->token = $this->apiKey();
+            $this->tokenAt = now_ts();
+            return;
+        }
+        if (!$this->has_key()) {
+            throw new PanelError('کلید API این پنل تنظیم نشده است؛ از My Account → API Keys یک کلید بسازید');
+        }
+        if (!$force && $this->token !== null && (now_ts() - $this->tokenAt) < 3000) {
+            return;
+        }
+        if (panel_link_offline($this->row)) {
+            throw new PanelError('connection failed: panel link is offline (retry later)');
+        }
+        $url = $this->base() . '/api/admin/token';
+        $body = http_build_query(['username' => $this->username(), 'password' => $this->password()]);
+        $timeout = max(5, min(120, set_int('panel_test_timeout', 20)));
+        [$payload, $error, $status] = http_request('POST', $url,
+            ['Content-Type: application/x-www-form-urlencoded', 'Accept: application/json'],
+            $body, true, $timeout);
+        if ($payload === null) {
+            panel_link_note($this->row, false, (string) $error);
+            throw new PanelError('connection failed: ' . $error);
+        }
+        $decoded = json_decode((string) $payload, true);
+        if ($status >= 400 || !is_array($decoded) || empty($decoded['access_token'])) {
+            panel_link_note($this->row, true);
+            $detail = panel_error_detail($decoded, (string) $payload);
+            throw new PanelError('login failed: HTTP ' . $status . ($detail !== '' ? ' — ' . $detail : ''), $status);
+        }
+        panel_link_note($this->row, true);
+        $this->token = (string) $decoded['access_token'];
+        $this->tokenAt = now_ts();
+    }
+
+    /** یک تماس REST با توکن Bearer؛ ۴۰۱ ⇒ یک بار ورود دوباره. */
+    public function request(string $method, string $path, ?array $json = null, array $query = [], bool $retry = true): array
+    {
+        $this->login();
+        if (panel_link_offline($this->row)) {
+            throw new PanelError('connection failed: panel link is offline (retry later)');
+        }
+        $url = $this->base() . $path . ($query ? '?' . http_build_query($query) : '');
+        $headers = ['Accept: application/json', 'Authorization: Bearer ' . $this->token];
+        $body = null;
+        if ($json !== null) {
+            $headers[] = 'Content-Type: application/json';
+            $body = json_encode($json, JSON_UNESCAPED_UNICODE);
+        }
+        $timeout = isset($GLOBALS['wallet_status_timeout']) ? (int) $GLOBALS['wallet_status_timeout']
+            : max(5, min(120, set_int('panel_test_timeout', 20)));
+        [$payload, $error, $status] = http_request($method, $url, $headers, $body, true, $timeout);
+        if ($payload === null) {
+            panel_link_note($this->row, false, (string) $error);
+            throw new PanelError('connection failed: ' . $error);
+        }
+        panel_link_note($this->row, true);
+        $decoded = json_decode((string) $payload, true);
+        if ($status === 401) {
+            panel_link_note($this->row, true);
+            throw new PanelError('کلید API پنل ربکا معتبر نیست (۴۰۱) — کلید را در «پنل‌های من» عوض کنید', 401);
+        }
+        if ($status >= 400) {
+            $detail = panel_error_detail($decoded, (string) $payload);
+            throw new PanelError('HTTP ' . $status . ($detail !== '' ? ' — ' . $detail : ''), $status);
+        }
+        return is_array($decoded) ? $decoded : [];
+    }
+
+    /** مثل request() ولی مقدار خام JSON را برمی‌گرداند (بعضی مسیرها عدد/رشته می‌دهند). */
+    public function raw(string $method, string $path, ?array $json = null, array $query = []): mixed
+    {
+        $this->login();
+        if (panel_link_offline($this->row)) {
+            throw new PanelError('connection failed: panel link is offline (retry later)');
+        }
+        $url = $this->base() . $path . ($query ? '?' . http_build_query($query) : '');
+        $headers = ['Accept: application/json', 'Authorization: Bearer ' . $this->token];
+        $body = null;
+        if ($json !== null) {
+            $headers[] = 'Content-Type: application/json';
+            $body = json_encode($json, JSON_UNESCAPED_UNICODE);
+        }
+        $timeout = isset($GLOBALS['wallet_status_timeout']) ? (int) $GLOBALS['wallet_status_timeout']
+            : max(5, min(120, set_int('panel_test_timeout', 20)));
+        [$payload, $error, $status] = http_request($method, $url, $headers, $body, true, $timeout);
+        if ($payload === null) {
+            panel_link_note($this->row, false, (string) $error);
+            throw new PanelError('connection failed: ' . $error);
+        }
+        panel_link_note($this->row, true);
+        $decoded = json_decode((string) $payload, true);
+        if ($status >= 400) {
+            throw new PanelError('HTTP ' . $status . ' — ' . panel_error_detail($decoded, (string) $payload), $status);
+        }
+        return $decoded;
+    }
+
+    public function me(): array
+    {
+        return $this->request('GET', '/api/admin');
+    }
+
+    public function own_admin_info(): array
+    {
+        return $this->me();
+    }
+
+    /** نقش‌های این پنل = پریست‌های خودِ ربات (ربکا نقشِ API ندارد). */
+    public function roles(): array
+    {
+        $out = [];
+        foreach (rb_roles_all((int) ($this->row['id'] ?? 0)) as $role) {
+            $out[] = [
+                'id'          => (int) $role['id'],
+                'name'        => (string) $role['name'],
+                'is_owner'    => false,
+                'users_limit' => (int) ($role['users_limit'] ?? 0),
+            ];
+        }
+        return $out;
+    }
+
+    /** گروه‌ها؛ پیش‌فرض گروه‌های «ادمین» (چون گروه کاربر با آنها قاطی نشود). */
+    public function groups(string $type = 'admin'): array
+    {
+        $data = $this->request('GET', '/api/groups', null,
+            $type !== '' ? ['type' => $type] : []);
+        $list = $data['groups'] ?? $data;
+        return is_array($list) ? $list : [];
+    }
+
+    /** گروهِ «ادمین» با این نام را برمی‌گرداند و اگر نبود می‌سازد. */
+    public function group_ensure(string $name): int
+    {
+        $name = trim(mb_substr($name, 0, 60));
+        if ($name === '') {
+            return 0;
+        }
+        foreach ($this->groups() as $group) {
+            if (mb_strtolower((string) ($group['name'] ?? '')) === mb_strtolower($name)
+                && (string) ($group['type'] ?? 'admin') !== 'user') {
+                return (int) ($group['id'] ?? 0);
+            }
+        }
+        try {
+            $res = $this->request('POST', '/api/groups', ['name' => $name, 'type' => 'admin']);
+            return (int) ($res['id'] ?? 0);
+        } catch (PanelError $ex) {
+            /* ۴۰۹ = همین نام از قبل هست؛ شناسه‌اش را از فهرست برمی‌گردانیم. */
+            if ($ex->status === 409) {
+                foreach ($this->groups() as $group) {
+                    if (mb_strtolower((string) ($group['name'] ?? '')) === mb_strtolower($name)) {
+                        return (int) ($group['id'] ?? 0);
+                    }
+                }
+                return 0;
+            }
+            throw $ex;
+        }
+    }
+
+    /** سرویس‌های پنل (برای انتخاب دسترسی نقش و برای تخصیص به ادمین). */
+    public function services(): array
+    {
+        $data = $this->request('GET', '/api/v2/services');
+        $list = $data['services'] ?? $data;
+        if (!is_array($list)) {
+            return [];
+        }
+        $out = [];
+        foreach ($list as $svc) {
+            if (!is_array($svc)) {
+                continue;
+            }
+            $out[] = [
+                'id'       => (int) ($svc['id'] ?? 0),
+                'name'     => (string) ($svc['name'] ?? ('سرویس ' . ($svc['id'] ?? ''))),
+                'users'    => (int) ($svc['user_count'] ?? 0),
+                'used'     => (int) ($svc['used_traffic'] ?? 0),
+            ];
+        }
+        return $out;
+    }
+
+    /**
+     * ساخت ادمین. امضای متد مثل PgPanel است تا مسیر تحویلِ موجود بدون تغییر
+     * کار کند: $roleId اینجا شناسهٔ نقشِ ذخیره‌شده در ربات است.
+     */
+    public function create_admin(string $username, string $password, int $roleId, array $extra = []): array
+    {
+        $role = rb_role_get($roleId);
+        if ($role === null) {
+            throw new PanelError('نقش ربکای انتخاب‌شده پیدا نشد؛ دوباره نقش بسازید');
+        }
+        $body = [
+            'username' => $username,
+            'password' => $password,
+            'role'     => (string) ($role['role'] ?? '') !== '' ? (string) $role['role'] : 'standard',
+            'status'   => (string) ($extra['status'] ?? '') !== '' ? (string) $extra['status'] : 'active',
+            'permissions' => rb_permissions_build(rb_role_permission_keys($role)),
+            'show_user_traffic' => true,
+        ];
+        $services = rb_role_service_ids($role);
+        if (!$services) {
+            /* «هیچ سرویسی انتخاب نشده» یعنی همهٔ سرویس‌های پنل؛ در ربکا لیست خالی
+               به معنی «بدون سرویس» خوانده می‌شود و ادمین بی‌سرویس می‌ماند. */
+            try {
+                foreach ($this->services() as $svc) {
+                    $sid = (int) ($svc['id'] ?? 0);
+                    if ($sid > 0) {
+                        $services[] = $sid;
+                    }
+                }
+            } catch (Throwable $ex) {
+                log_line('warning', 'rb service list for admin create failed: ' . $ex->getMessage());
+            }
+        }
+        if ($services) {
+            $body['services'] = array_values(array_unique($services));
+        }
+        if (isset($extra['data_limit']) && (int) $extra['data_limit'] > 0) {
+            $body['data_limit'] = (int) $extra['data_limit'];
+        }
+        if (!empty($extra['expire'])) {
+            /* ربکا فیلد expire را int64 (epoch ثانیه) می‌خواهد؛ رشتهٔ ISO باعث
+               خطای «cannot unmarshal string into ... expire of type int64» می‌شد. */
+            $expire = $extra['expire'];
+            $expireTs = is_numeric($expire) ? (int) $expire : panel_datetime_ts((string) $expire);
+            if ($expireTs > 0) {
+                $body['expire'] = $expireTs;
+            }
+        }
+        if (isset($extra['users_limit']) && (int) $extra['users_limit'] > 0) {
+            $body['users_limit'] = (int) $extra['users_limit'];
+        }
+        if (!empty($extra['note'])) {
+            $body['note'] = mb_substr((string) $extra['note'], 0, 190);
+        }
+        $perms = (array) ($body['permissions']['users'] ?? []);
+        $ipLimit = (int) ($extra['ip_limit'] ?? 0);
+        if ($ipLimit > 0) {
+            $perms['max_ip_limit_per_user'] = $ipLimit;
+            $perms['manage_ip_limit'] = true;
+        }
+        $speed = (int) ($extra['speed_limit'] ?? 0);
+        if ($speed > 0) {
+            $perms['max_speed_limit_per_user'] = $speed;
+            $perms['manage_speed_limit'] = true;
+        }
+        $body['permissions']['users'] = $perms;
+        if (!empty($extra['group_id'])) {
+            $body['group_ids'] = [(int) $extra['group_id']];
+        }
+        return $this->request('POST', '/api/admin', $body);
+    }
+
+    public function admin_by_username(string $username): ?array
+    {
+        try {
+            return $this->admin_info($username);
+        } catch (Throwable $ex) {
+            if ($ex instanceof PanelError && $ex->status === 0) {
+                throw $ex;
+            }
+            return null;
+        }
+    }
+
+    public function admin_info(string $username): array
+    {
+        $username = trim($username);
+        if ($username === '') {
+            throw new PanelError('admin username is empty; refusing to read panel-wide stats');
+        }
+        $data = $this->request('GET', '/api/admins', null, ['username' => $username, 'limit' => 50]);
+        $admins = $data['admins'] ?? [];
+        if (is_array($admins)) {
+            foreach ($admins as $row) {
+                if (is_array($row)
+                    && mb_strtolower((string) ($row['username'] ?? '')) === mb_strtolower($username)) {
+                    return $this->normalize_admin($row);
+                }
+            }
+        }
+        throw new PanelError('admin not found: ' . $username);
+    }
+
+    /** یکسان‌سازی نام فیلدها با پاسارگارد تا مترِ موجود بدون تغییر بخواند. */
+    private function normalize_admin(array $row): array
+    {
+        $row['users_usage'] = (int) ($row['users_usage'] ?? $row['lifetime_usage'] ?? 0);
+        $row['lifetime_usage'] = (int) ($row['lifetime_usage'] ?? $row['users_usage'] ?? 0);
+        $row['users_count'] = (int) ($row['users_count'] ?? $row['active_users'] ?? 0);
+        $row['is_active'] = ((string) ($row['status'] ?? 'active')) === 'active';
+        return $row;
+    }
+
+    public function delete_admin(int $id): void
+    {
+        $username = $this->admin_username_by_id($id);
+        if ($username !== '') {
+            $this->delete_admin_by_username($username);
+        }
+    }
+
+    public function delete_admin_by_username(string $username): void
+    {
+        $this->request('DELETE', '/api/admin/' . rawurlencode($username));
+    }
+
+    public function delete_admin_with_users(string $username): array
+    {
+        /* ربکا با حذف ادمین، کاربرانش را هم پاک می‌کند؛ فهرست کاربران قبل از حذف
+           برای گزارش برگردانده می‌شود. */
+        $touched = [];
+        try {
+            foreach ($this->users_of($username, 100, 0) as $user) {
+                $touched[] = ['id' => (int) ($user['id'] ?? 0), 'username' => (string) ($user['username'] ?? '')];
+            }
+        } catch (Throwable $ex) {
+            /* فهرست کاربران اختیاری است؛ حذف ادمین نباید متوقف شود. */
+        }
+        $this->delete_admin_by_username($username);
+        return ['deleted' => true, 'users' => $touched];
+    }
+
+    public function admin_username_by_id(int $adminId): string
+    {
+        if ($adminId <= 0) {
+            return '';
+        }
+        if (isset($GLOBALS['rb_admin_name_cache'][$adminId])) {
+            return (string) $GLOBALS['rb_admin_name_cache'][$adminId];
+        }
+        $data = $this->request('GET', '/api/admins', null, ['limit' => 500]);
+        foreach ((array) ($data['admins'] ?? []) as $row) {
+            if ((int) ($row['id'] ?? 0) === $adminId) {
+                $name = (string) ($row['username'] ?? '');
+                $GLOBALS['rb_admin_name_cache'][$adminId] = $name;
+                return $name;
+            }
+        }
+        return '';
+    }
+
+    public function update_admin(string $username, array $fields): array
+    {
+        return $this->request('PUT', '/api/admin/' . rawurlencode($username), $fields);
+    }
+
+    public function set_admin_users_limit(string $username, int $limit): array
+    {
+        return $this->update_admin($username, ['users_limit' => max(0, $limit)]);
+    }
+
+    public function set_password(string $username, string $password): array
+    {
+        return $this->update_admin($username, ['password' => $password]);
+    }
+
+    public function set_status(mixed $admin, string $status): array
+    {
+        $username = is_string($admin) ? $admin : (string) ($admin['username'] ?? '');
+        $map = ['active' => 'active', 'disabled' => 'disabled', 'limited' => 'limited',
+                'expired' => 'expired', 'on_hold' => 'on_hold'];
+        return $this->update_admin($username, ['status' => $map[$status] ?? $status]);
+    }
+
+    /**
+     * مصرف ادمین از مسیر رسمی GET /api/admin/usage/{username} (بایت).
+     * خروجی با کلیدهای پاسارگارد هم سازگار است (total_users / data_limit / status)
+     * چون موتور حساب‌داریِ مشترک همین کلیدها را می‌خواند.
+     * اگر مسیر رسمی جواب نداد، جمع مصرف کاربران همان ادمین خوانده می‌شود؛
+     * اگر آن هم نشد used_traffic = null برمی‌گردد تا «صفر جعلی» ثبت نشود.
+     */
+    public function usage(int $adminId, string $username = ''): array
+    {
+        $name = $username !== '' ? $username : $this->admin_username_by_id($adminId);
+        $used = null;
+        if ($name !== '') {
+            try {
+                $res = $this->raw('GET', '/api/admin/usage/' . rawurlencode($name));
+                $used = is_numeric($res) ? (int) $res
+                    : (int) ($res['used_traffic'] ?? $res['usage'] ?? 0);
+            } catch (Throwable $ex) {
+                log_line('warning', 'rb admin usage failed: ' . $ex->getMessage(), ['admin' => $name]);
+            }
+        }
+        $row = $name !== '' ? $this->admin_info($name) : [];
+        if ($used === null && $name !== '') {
+            $sum = 0;
+            $seen = 0;
+            try {
+                foreach ($this->users_of_all($name) as $user) {
+                    if (isset($user['used_traffic'])) {
+                        $sum += max(0, (int) $user['used_traffic']);
+                        $seen++;
+                    }
+                }
+                if ($seen > 0) {
+                    $used = $sum;
+                }
+            } catch (Throwable $ex) {
+                log_line('warning', 'rb usage fallback failed: ' . $ex->getMessage(), ['admin' => $name]);
+            }
+        }
+        $usersCount = (int) ($row['users_count'] ?? 0);
+        return [
+            'used_traffic' => $used,
+            'lifetime_used_traffic' => (int) ($row['lifetime_usage'] ?? ($used ?? 0)),
+            'total_users' => $usersCount,
+            'users_count' => $usersCount,
+            'online_users' => (int) ($row['online_users'] ?? 0),
+            'data_limit' => (int) ($row['data_limit'] ?? 0),
+            'status' => (string) ($row['status'] ?? ''),
+        ];
+    }
+
+    /* ---------------- مسیرهای رسمی کاربر (کاربر = کانفیگ) ---------------- */
+
+    public function create_user(array $body): array
+    {
+        return $this->request('POST', '/api/user', $body);
+    }
+
+    public function update_user(string $username, array $body): array
+    {
+        return $this->request('PUT', '/api/user/' . rawurlencode($username), $body);
+    }
+
+    public function delete_user(string $username): void
+    {
+        $this->request('DELETE', '/api/user/' . rawurlencode($username));
+    }
+
+    public function reset_user_usage(string $username): array
+    {
+        return $this->request('POST', '/api/user/' . rawurlencode($username) . '/reset');
+    }
+
+    public function revoke_user_sub(string $username): array
+    {
+        return $this->request('POST', '/api/user/' . rawurlencode($username) . '/revoke_sub');
+    }
+
+    public function user_usage(string $username): array
+    {
+        $res = $this->request('GET', '/api/user/' . rawurlencode($username) . '/usage');
+        return is_array($res) ? $res : [];
+    }
+
+    /* ---------------- آمار رسمی ادمین و پنل ---------------- */
+
+    public function admin_usage_daily(string $username): array
+    {
+        return $this->request('GET', '/api/admin/' . rawurlencode($username) . '/usage/daily');
+    }
+
+    public function admin_usage_nodes(string $username): array
+    {
+        return $this->request('GET', '/api/admin/' . rawurlencode($username) . '/usage/nodes');
+    }
+
+    public function admins(): array
+    {
+        $data = $this->request('GET', '/api/admins');
+        $list = $data['admins'] ?? $data;
+        return is_array($list) ? $list : [];
+    }
+
+    public function set_admin_enabled(string $username, bool $on): array
+    {
+        return $this->request('POST', '/api/admin/' . rawurlencode($username)
+            . ($on ? '/enable' : '/disable'));
+    }
+
+    public function nodes(): array
+    {
+        $data = $this->request('GET', '/api/nodes');
+        $list = $data['nodes'] ?? $data;
+        return is_array($list) ? $list : [];
+    }
+
+    public function nodes_usage(): array
+    {
+        return $this->request('GET', '/api/nodes/usage');
+    }
+
+    public function inbounds(): array
+    {
+        $data = $this->request('GET', '/api/inbounds');
+        $list = $data['inbounds'] ?? $data;
+        return is_array($list) ? $list : [];
+    }
+
+    public function system_stats(): array
+    {
+        return $this->request('GET', '/api/system');
+    }
+
+    public function users_of(string $adminUsername, int $limit = 200, int $offset = 0): array
+    {
+        $query = ['limit' => max(1, $limit), 'offset' => max(0, $offset)];
+        if (trim($adminUsername) !== '') {
+            /* پارامتر رسمی فیلتر مالک در GET /api/users */
+            $query['owner'] = trim($adminUsername);
+        }
+        $data = $this->request('GET', '/api/users', null, $query);
+        $list = $data['users'] ?? [];
+        return is_array($list) ? $list : [];
+    }
+
+    /**
+     * کاربرانِ آنلاین — برای موتور ساعتی. ردیفی که is_online دارد همان را ملاک
+     * می‌گیریم؛ بقیه با تازگیِ online_at سنجیده می‌شوند (زمان پنل، نه ساعت سرور).
+     */
+    public function online_users_of(string $adminUsername, int $limit = 1000): array
+    {
+        $rows = $this->users_of_all($adminUsername);
+        if (count($rows) > $limit) {
+            $rows = array_slice($rows, 0, $limit);
+        }
+        $panelNow = $this->panel_now_ts() ?? now_ts();
+        $out = [];
+        foreach ($rows as $user) {
+            if (array_key_exists('is_online', $user)) {
+                if (!empty($user['is_online'])) {
+                    $out[] = $user;
+                }
+                continue;
+            }
+            $ts = panel_datetime_ts($user['online_at'] ?? ($user['last_online'] ?? null));
+            if ($ts > 0 && $panelNow - $ts <= 420) {
+                $out[] = $user;
+            }
+        }
+        return $out;
+    }
+
+    /** آمار سیستم از مسیر رسمی GET /api/system. */
+    public function system_info(): array
+    {
+        try {
+            return $this->system_stats();
+        } catch (Throwable $ex) {
+            return $this->me();
+        }
+    }
+
+    /* --- سازگاری با PgPanel: این‌ها همیشه جواب می‌دهند و هرگز fatal نمی‌کنند --- */
+
+    /** ربکا برای هر ادمین «online_users» رسمی می‌دهد ⇒ صورت‌حساب ساعتی پشتیبانی می‌شود. */
+    public function online_billing_capability(): array
+    {
+        return ['ok' => true,
+                'message' => 'شمارش کاربر آنلاین از فیلد رسمی online_users ادمین خوانده می‌شود'];
+    }
+
+    /** تعداد کاربران آنلاین یک ادمین (فیلد رسمی GET /api/admins). */
+    public function admin_online_users(string $username): int
+    {
+        $row = $this->admin_info($username);
+        return max(0, (int) ($row['online_users'] ?? 0));
+    }
+
+    /** همهٔ کاربران یک ادمین (یا همهٔ کاربران پنل وقتی نام خالی باشد). */
+    public function users_of_all(string $adminUsername = ''): array
+    {
+        $out = [];
+        $limit = 200;
+        $offset = 0;
+        for ($page = 0; $page < 50; $page++) {
+            $query = ['limit' => $limit, 'offset' => $offset];
+            if (trim($adminUsername) !== '') {
+                $query['owner'] = trim($adminUsername);
+            }
+            $res = $this->request('GET', '/api/users', null, $query);
+            $rows = (array) ($res['users'] ?? []);
+            foreach ($rows as $row) {
+                $out[] = $row;
+            }
+            if (count($rows) < $limit) {
+                break;
+            }
+            $offset += $limit;
+        }
+        return $out;
+    }
+
+    public function user_info(mixed $ref): array
+    {
+        return $this->user_by_ref($ref);
+    }
+
+    /** کش کاربران یک نمونهٔ کلاینت — برای تبدیل شناسهٔ عددی به همان ردیف. */
+    private array $usersCache = [];
+
+    private function user_by_ref(mixed $ref): array
+    {
+        if (is_numeric($ref)) {
+            $id = (int) $ref;
+            if (isset($this->usersCache[$id])) {
+                return $this->usersCache[$id];
+            }
+            foreach ($this->users_of_all('') as $row) {
+                $rid = (int) ($row['id'] ?? 0);
+                if ($rid > 0) {
+                    $this->usersCache[$rid] = $row;
+                }
+            }
+            if (isset($this->usersCache[$id])) {
+                return $this->usersCache[$id];
+            }
+            try {
+                return $this->request('GET', '/api/user/' . $id);
+            } catch (Throwable $ex) {
+                return [];
+            }
+        }
+        $username = trim((string) $ref);
+        if ($username === '') {
+            return [];
+        }
+        $res = $this->request('GET', '/api/users', null, ['username' => $username, 'limit' => 50]);
+        foreach ((array) ($res['users'] ?? []) as $row) {
+            if ((string) ($row['username'] ?? '') === $username) {
+                return $row;
+            }
+        }
+        return [];
+    }
+
+    /**
+     * وضعیت اتصال زندهٔ یک کاربر. ربکا فیلد رسمی is_online را در GET /api/users
+     * می‌دهد؛ اگر false بود ولی online_at تازه بود، همان تازگی ملاک است.
+     * کلید available مثل PgPanel برگردانده می‌شود تا موتور کیف‌پول/ساعتی
+     * «نامعلوم» را با «آفلاین» قاطی نکند.
+     */
+    public function user_online_connections(mixed $ref): array
+    {
+        $row = $this->user_by_ref($ref);
+        if ($row === []) {
+            return ['connections' => 0, 'devices' => 0, 'available' => true, 'online' => false];
+        }
+        $online = !empty($row['is_online']);
+        if (!$online) {
+            $ts = panel_datetime_ts($row['online_at'] ?? ($row['last_online'] ?? null));
+            $online = $ts > 0 && (now_ts() - $ts) <= 420;
+        }
+        $value = $online ? 1 : 0;
+        return ['connections' => $value, 'devices' => $value,
+                'available' => true, 'online' => $online];
+    }
+
+    /** ساعت خودِ پنل (از تاریخچهٔ CPU در GET /api/system) — برای مقایسهٔ زمان‌های بدون تایم‌زون. */
+    public function panel_now_ts(): ?int
+    {
+        if (isset($GLOBALS['rb_panel_now_cache'][$this->base()])) {
+            $cached = (int) $GLOBALS['rb_panel_now_cache'][$this->base()];
+            return $cached > 0 ? $cached : null;
+        }
+        $now = 0;
+        try {
+            $sys = $this->system_stats();
+            foreach ((array) ($sys['cpu_history'] ?? []) as $point) {
+                $ts = (int) ($point['timestamp'] ?? 0);
+                if ($ts > $now) {
+                    $now = $ts;
+                }
+            }
+            if ($now <= 0 && !empty($sys['uptime_seconds'])) {
+                $now = now_ts();
+            }
+        } catch (Throwable $ex) {
+            $now = 0;
+        }
+        $GLOBALS['rb_panel_now_cache'][$this->base()] = $now;
+        return $now > 0 ? $now : null;
+    }
+
+    public function set_user_status(mixed $ref, string $status): array
+    {
+        $row = $this->user_by_ref($ref);
+        $username = (string) ($row['username'] ?? (is_numeric($ref) ? '' : $ref));
+        if ($username === '') {
+            return ['ok' => false, 'detail' => 'کاربر پیدا نشد'];
+        }
+        return $this->request('PUT', '/api/user/' . rawurlencode($username), ['status' => $status]);
+    }
+
+    /** ربکا HWID ندارد؛ خروجی خالی تا جریان‌های کاربری نشکند. */
+    public function reset_hwids(mixed $ref): array
+    {
+        return ['ok' => false, 'detail' => 'پنل ربکا HWID ندارد'];
+    }
+
+}
 /*
    8) SELF-UPDATE — نسخهٔ تازه از مخزن گیت‌هاب، بدون دست‌زدن به داده.
 
@@ -5935,7 +7285,7 @@ function product_detail_text(array $product): string
             . '♾️ <b>پنل نامحدود</b>' . "\n"
             . '💵 قیمت هر کاربر: <b>' . money(unlimited_user_price($product)) . "</b>\n"
             . '👥 تعداد کاربر: <b>هر تعدادی که بخواهی</b> — بدون سقف' . "\n"
-            . '📱 دستگاه هر کاربر: ' . fa_digits((int) ($product['device_limit'] ?? 0)) . "\n\n"
+            . '📱 دستگاه هر کاربر: ' . limit_text((int) ($product['device_limit'] ?? 0)) . "\n\n"
             . 'تعداد کاربر دلخواهتان را وارد می‌کنید و مبلغ فاکتور برابر است با تعداد کاربر × قیمت هر کاربر.'
             . "\n\n" . '<i>مدت اعتبار و محدودیت واقعی دستگاه‌ها مستقیماً از تنظیمات نقش در پنل پاسارگارد اعمال می‌شود.</i>';
     }
@@ -5948,7 +7298,7 @@ function product_detail_text(array $product): string
     return $product['emoji'] . ' <b>' . e($product['name']) . "</b>\n\n"
         . '👤 تعداد کاربر: ' . fa_digits((int) $product['max_users']) . "\n"
         . '📦 سقف حجم پنل: ' . $cap . "\n"
-        . '📱 دستگاه هر کاربر: ' . fa_digits((int) $product['device_limit']) . "\n"
+        . '📱 دستگاه هر کاربر: ' . limit_text((int) $product['device_limit']) . "\n"
         . '⏳ اعتبار پنل: ' . fa_digits((int) $product['days']) . " روز\n"
         . '💵 قیمت هر گیگ: ' . money((int) $product['per_gb_price']) . "\n"
         . '⏱ اجاره / ساعت: ' . money((int) $product['hourly_price']) . "\n"
@@ -6025,6 +7375,10 @@ function prepaid_hours(): int
 /** مبلغ پیش‌پرداخت = قیمت ساعتی × ساعت‌های پیش‌پرداخت */
 function panel_prepaid_amount(array $product): int
 {
+    /* پنل حجمیِ ربکا فقط «به ازای مصرف» است: نه پیش‌پرداخت ساعتی، نه کسر ساعتی. */
+    if (product_panel_is_rebecca($product)) {
+        return 0;
+    }
     $hourly = max(0, (int) ($product['hourly_price'] ?? 0));
     if ($hourly === 0 || !set_bool('billing_hourly', true)) {
         return 0;
@@ -6985,6 +8339,26 @@ function screen_trial_product(int|string $chat, ?int $messageId, int $uid, int $
     ]);
 }
 
+/**
+ * آیا پنل مؤثرِ این محصول از نوع ربکاست؟
+ * ربکا نام کاربری دلخواه نمی‌گیرد (نام‌هایش رندوم خودِ پنل است)؛ فقط پاسارگارد
+ * «نام کاربری دلخواه» می‌پرسد.
+ */
+function product_panel_is_rebecca(?array $product): bool
+{
+    if ($product === null) {
+        return false;
+    }
+    $row = null;
+    if (!empty($product['panel_id'])) {
+        $row = DB::one('SELECT * FROM pg_panels WHERE id=?', [(int) $product['panel_id']]);
+    }
+    if ($row === null) {
+        $row = DB::one('SELECT * FROM pg_panels WHERE active=1 ORDER BY is_default DESC, id LIMIT 1');
+    }
+    return $row !== null && panel_kind($row) === 'rebecca';
+}
+
 /** انتخاب نوع نام کاربری — برای خرید، خرید نامحدود و تست */
 function screen_username_choice(int|string $chat, ?int $messageId, int $productId,
                                 string $mode, int $unlimitedUsers = 0): void
@@ -6993,6 +8367,18 @@ function screen_username_choice(int|string $chat, ?int $messageId, int $productI
     if ($mode === 'trial' && !trial_product_allowed($product)) {
         ui_show($chat, $messageId, 'این محصول برای سرویس تست در دسترس نیست.',
             [[btn('« تست پنل', 'menu:trial', null, 'danger')]]);
+        return;
+    }
+    /* ربکا: هیچ سؤالی دربارهٔ نام کاربری پرسیده نمی‌شود؛ ربات نام و رمز رندوم
+       می‌سازد و سفارش همان‌جا شروع می‌شود. */
+    if (product_panel_is_rebecca($product)) {
+        $randName = random_panel_username();
+        if ($mode === 'trial') {
+            start_trial_order((int) $chat, $chat, $messageId, $productId, $randName);
+        } else {
+            start_panel_order((int) $chat, $chat, $messageId, $productId, $randName,
+                $unlimitedUsers);
+        }
         return;
     }
     $title = $mode === 'trial' ? '🧪 پنل تست' : '🛒 خرید پنل';
@@ -7274,7 +8660,7 @@ function panel_live_info(array $panel, bool $withDevices = true): array
         return $out;
     }
     try {
-        $client = new PgPanel($pgRow);
+        $client = panel_client($pgRow);
         /* مصرف فقط از ادمینِ همین پنل خوانده می‌شود (نه آمار کل پنل) */
         $info = panel_usage_bytes($pgRow, (int) ($panel['panel_admin_id'] ?? 0),
             (string) $panel['panel_username']);
@@ -7564,7 +8950,7 @@ function panel_delete_own(array $panel): array
     $usersDeleted = 0;
     if ($panelRow !== null) {
         try {
-            $purge = (new PgPanel($panelRow))->delete_admin_with_users(
+            $purge = (panel_client($panelRow))->delete_admin_with_users(
                 (string) $panel['panel_username']);
             $usersDeleted = (int) ($purge['users'] ?? 0);
         } catch (Throwable $ex) {
@@ -7608,7 +8994,7 @@ function panel_change_password(int $panelId, string $password): array
         return [false, 'پنل پاسارگارد این پنل حذف شده است.'];
     }
     try {
-        (new PgPanel($pgRow))->set_password((string) $panel['panel_username'], $password);
+        (panel_client($pgRow))->set_password((string) $panel['panel_username'], $password);
     } catch (Throwable $ex) {
         return [false, 'تغییر رمز روی پنل انجام نشد: ' . mb_substr($ex->getMessage(), 0, 160)
             . "\n<i>مطمئن شو کلید API اجازهٔ admins.update دارد.</i>"];
@@ -7714,7 +9100,7 @@ function panel_reset_devices(int $panelId): array
         return [false, 'پنل پاسارگارد این پنل حذف شده است.'];
     }
     try {
-        $client = new PgPanel($pgRow);
+        $client = panel_client($pgRow);
         $users = $client->users_of((string) $panel['panel_username'], 200);
     } catch (Throwable $ex) {
         return [false, 'خواندن کاربران پنل انجام نشد: ' . mb_substr($ex->getMessage(), 0, 160)];
@@ -8035,11 +9421,14 @@ function console_menu_rows(?int $uid = null): array
     $rows = [
         [btn('📊 آمار و گزارشات', 'ad:stats'), btn('🧾 رسیدها و مالی', 'ad:finance')],
         [btn('👥 مدیریت کاربران', 'ad:users'), btn('📦 محصولات و دسته‌ها', 'ad:cats')],
-        [btn('🔌 پنل‌های پاسارگاد', 'ad:panel'), btn('🏢 پنل‌های فروخته‌شده', 'ad:panels')],
+        [btn('➕ افزودن پنل', 'ad:panel:new', null, 'success'), btn('🗂 پنل‌های من', 'ad:panel')],
         [btn('⚙️ تنظیمات ربات', 'ad:settings'), btn('💳 درگاه‌های پرداخت', 'ad:pay')],
-        [btn('🔍 جستجوی سفارشات', 'ad:find'), btn('📢 پیام همگانی', 'ad:broadcast')],
-        [btn('📢 قفل کانال اجباری', 'ad:fj'), btn('💾 بکاپ', 'ad:backup')],
+        [btn('🔍 جستجوی سفارشات', 'ad:find'), btn('🏢 پنل‌های فروخته‌شده', 'ad:panels')],
+        [btn('📢 پیام همگانی', 'ad:broadcast'), btn('📢 قفل کانال اجباری', 'ad:fj')],
     ];
+    /* v3.24.0 — «بکاپ» و «گزارشات» فقط یک دکمه دارند و آن هم داخل
+       «⚙️ تنظیمات ربات ← 🗄 بکاپ و گزارشات» است. هیچ منوی دیگری
+       دکمهٔ جداگانه برای این دو مورد ندارد. */
     /* فقط مالک اصلی می‌تواند به نقش‌ها دست بزند؛ هم‌مالک منوی کامل دارد اما
        هرگز نمی‌تواند مالک یا هم‌مالک دیگری را عزل کند. */
     if (admin_can_manage_roles($uid)) {
@@ -8061,13 +9450,12 @@ function group_kb(string $group): array
             [btn('📦 همهٔ محصولات', 'ad:products'), btn('🧩 اسلات‌ها', 'ad:slots')],
         ],
         'panels' => [
-            [btn('🔌 لیست پنل‌ها', 'ad:panel', null, 'success')],
+            [btn('🗂 پنل‌های من', 'ad:panel', null, 'success')],
             [btn('🏢 پنل‌های فروخته‌شده', 'ad:panels')],
         ],
         default => [
             [btn('💳 درگاه‌های پرداخت', 'ad:pay', null, 'success')],
             [btn('⚙️ تنظیمات', 'ad:settings'), btn('📢 پیام همگانی', 'ad:broadcast')],
-            [btn('📢 تنظیم گپ گزارشات', 'ad:report'), btn('💾 بکاپ', 'ad:backup')],
             [btn('❓ راهنما', 'ad:help')],
         ],
     };
@@ -8376,7 +9764,7 @@ function screen_category(int|string $chat, ?int $messageId, int $catId): void
             $text .= '   ⏱ ' . money((int) $product['hourly_price']) . ' /ساعت · 💵 '
                 . money((int) $product['per_gb_price']) . " /گیگ\n"
                 . '   👤 ' . fa_digits((int) $product['max_users']) . ' کاربر · 📱 '
-                . fa_digits((int) $product['device_limit']) . ' دستگاه · 📦 ' . $cap
+                . limit_text((int) $product['device_limit']) . ' · 📦 ' . $cap
                 . ' · ⏳ ' . fa_digits((int) $product['days']) . " روز\n\n";
         }
         $rows[] = [btn($product['emoji'] . ' ' . $product['name'], 'ad:prod:' . $product['id'],
@@ -8429,7 +9817,7 @@ function screen_product_admin(int|string $chat, ?int $messageId, int $productId)
                 ? ('💰 حداقل موجودی کیف پول برای خرید: <b>'
                     . money(max(0, (int) ($product['min_balance'] ?? 0))) . "</b>\n")
                 : '')
-            . '📱 دستگاهِ نمایش محصول: ' . fa_digits((int) ($product['device_limit'] ?? 0)) . "\n"
+            . '📱 دستگاهِ نمایش محصول: ' . limit_text((int) ($product['device_limit'] ?? 0)) . "\n"
             . '🎭 نقش پنل: '
             . role_title((int) $product['panel_id'], (int) $product['role_id']) . "\n\n"
             . UNLIMITED_ROLE_GUIDE;
@@ -8455,21 +9843,26 @@ function screen_product_admin(int|string $chat, ?int $messageId, int $productId)
     }
     $cap = (float) $product['data_cap_gb'] > 0
         ? fa_digits((float) $product['data_cap_gb']) . ' گیگ' : 'نامحدود';
+    /* پنل ربکا با فروش حجمی فقط «به ازای مصرف» است؛ قیمت ساعتی روی آن
+       بی‌معناست و نباید نه پرسیده شود نه نمایش داده شود. */
+    $rbMetered = $panel !== null && panel_kind($panel) === 'rebecca';
     $text = $base
-        . '⏱ اجارهٔ ساعتی: <b>' . money((int) $product['hourly_price']) . "</b>\n"
+        . ($rbMetered
+            ? '⏱ قیمت ساعتی: <b>ندارد</b> (فقط به ازای مصرف)' . "\n"
+            : '⏱ اجارهٔ ساعتی: <b>' . money((int) $product['hourly_price']) . "</b>\n")
         . '💵 قیمت هر گیگ: <b>' . money((int) $product['per_gb_price']) . "</b>\n"
         . '💰 حداقل موجودی: ' . money((int) $product['min_balance']) . "\n"
         . '💳 پیش‌پرداخت اولیه: ' . ((int) ($product['prepaid_amount'] ?? 0) > 0
             ? money((int) $product['prepaid_amount']) : 'ندارد') . "\n"
         . '👤 سقف کاربر: ' . fa_digits((int) $product['max_users']) . ' · 📱 دستگاه: '
-        . fa_digits((int) $product['device_limit']) . "\n"
+        . limit_text((int) $product['device_limit']) . "\n"
         . '⏳ اعتبار: ' . fa_digits((int) $product['days']) . ' روز · 📦 حجم: ' . $cap . "\n"
         . '🎭 نقش پنل: '
         . role_title((int) $product['panel_id'], (int) $product['role_id']) . "\n"
         . '🏷 پیشوند: <code>' . e($product['panel_prefix']) . '</code>';
     $rows = [
-        [btn('⏱ قیمت ساعتی', "ad:pf:$productId:hourly"),
-         btn('💵 قیمت گیگی', "ad:pf:$productId:pergb")],
+        ...($rbMetered ? [] : [[btn('⏱ قیمت ساعتی', "ad:pf:$productId:hourly")]]),
+        [btn('💵 قیمت گیگی', "ad:pf:$productId:pergb")],
         [btn('👤 سقف کاربر', "ad:pf:$productId:users"),
          btn('📱 دستگاه', "ad:pf:$productId:devices")],
         [btn('➕ بلاک کاربر', "ad:pf:$productId:block"),
@@ -8520,22 +9913,22 @@ function screen_pg_panels(int|string $chat, ?int $messageId): void
         $rows = [[btn('« مدیریت', 'ad:home', null, 'danger')]];
         $hint = 'هنوز هیچ پنلی وصل نیست.';
         if ($canFull) {
-            $rows = [[btn('➕ افزودن پنل', 'ad:pg:new', null, 'success')],
+            $rows = [[btn('➕ افزودن پنل', 'ad:panel:new', null, 'success')],
                 [btn('⚙️ تنظیمات اتصال', 'ad:setg:paneltest')],
                 [btn('« مدیریت', 'ad:home', null, 'danger')]];
-            $hint .= "\nبا «➕ افزودن پنل» نام، آدرس و <b>کلید API</b> پنل را بدهید.";
+            $hint .= "\nبا «➕ افزودن پنل» نوع پنل را انتخاب و آدرسش را بدهید.";
         } else {
-            $hint .= "\n<i>افزودن پنل و کلید API فقط برای مالک یا هم‌مالک مجاز است.</i>";
+            $hint .= "\n<i>افزودن پنل فقط برای مالک یا هم‌مالک مجاز است.</i>";
         }
-        Tg::show($chat, $messageId, "🔌 <b>پنل‌های پاسارگارد</b>\n\n" . $hint, $rows);
+        Tg::show($chat, $messageId, "🔌 <b>پنل‌های من</b>\n\n" . $hint, $rows);
         return;
     }
-    $text = "🔌 <b>پنل‌های پاسارگارد</b>\n" . SEP . "\n"
+    $text = "🔌 <b>پنل‌های من</b>\n" . SEP . "\n"
         . 'هر پنل یک داشبورد اختصاصی دارد: آمار زنده، سرور، فروش و کنترل دستگاه.' . "\n"
         . SEP . "\n\n";
     /* تست اتصال دستی حذف شد؛ اتصال هر پنل همان لحظهٔ ورود به داشبورد
        خودکار بررسی می‌شود */
-    $rows = $canFull ? [[btn('➕ افزودن پنل', 'ad:pg:new', null, 'success')]] : [];
+    $rows = [];
     foreach ($panels as $panel) {
         $flags = [];
         if ((int) $panel['is_default'] === 1) {
@@ -8544,17 +9937,19 @@ function screen_pg_panels(int|string $chat, ?int $messageId): void
         if ((int) $panel['active'] !== 1) {
             $flags[] = 'خاموش 🔴';
         }
+        $isRb = panel_kind($panel) === 'rebecca';
         $text .= '· <b>' . e((string) $panel['name']) . '</b>'
             . ($flags ? ' (' . implode(' · ', $flags) . ')' : '') . "\n"
             . '   <code>' . e(normalize_panel_url((string) $panel['url'])) . '</code>' . "\n"
-            . '   اتصال: 🔑 API Key' . (trim((string) ($panel['api_key'] ?? '')) === ''
+            . '   اتصال: ' . ($isRb && trim((string) ($panel['api_key'] ?? '')) === ''
+                ? '👤 یوزرنیم و رمز' : '🔑 API Key')
+            . (trim((string) ($panel['api_key'] ?? '')) === ''
+                && ($isRb ? trim((string) ($panel['username'] ?? '')) === '' : true)
                 ? ' — <i>کلید ثبت نشده</i>' : '')
             . ((int) $panel['last_ok_at'] ? '' : ' — <i>بدون تست موفق</i>') . "\n\n";
         $rows[] = [btn(((int) $panel['is_default'] === 1 ? '⭐ ' : '') . $panel['name'],
-            'ad:pg:' . $panel['id'], null, (int) $panel['active'] === 1 ? 'primary' : 'danger')];
-    }
-    if ($canFull) {
-        $rows[] = [btn('⚙️ تنظیمات اتصال', 'ad:setg:paneltest')];
+            ($isRb ? 'ad:rb:' : 'ad:pg:') . $panel['id'],
+            null, (int) $panel['active'] === 1 ? 'primary' : 'danger')];
     }
     $rows[] = [btn('« مدیریت', 'ad:home', null, 'danger')];
     Tg::show($chat, $messageId, $text . 'روی هر پنل بزنید تا داشبوردش باز شود.', $rows);
@@ -8569,7 +9964,7 @@ function pg_panel_dashboard_data(array $panel): array
     $out = ['online' => false, 'users' => 0, 'active_users' => 0, 'version' => '',
             'mem_total' => 0, 'mem_used' => 0, 'devices' => 0, 'error' => ''];
     try {
-        $client = new PgPanel($panel);
+        $client = panel_client($panel);
         /* داشبورد خودِ پنل: آمار همان حساب کلید API ملاک است. برای ادمینی که
            نام کاربری‌اش ثبت نشده یا در فهرست پیدا نشد، آمار کل پنل درست‌ترین
            جواب است؛ مصرف کاربران فروخته‌شده هرگز از این مسیر خوانده نمی‌شود. */
@@ -8631,6 +10026,18 @@ function pg_size(int $bytes): string
  */
 function screen_pg_panel(int|string $chat, ?int $messageId, int $panelId): void
 {
+    /* صفحه‌های تعاملی با تایم‌اوت کوتاه حرف می‌زنند تا ربات پشت یک پنلِ
+       کند گیر نکند (پولر تک‌پردازشی است و هر ثانیه یعنی معطلی همه). */
+    $GLOBALS['wallet_status_timeout'] = 8;
+    try {
+        screen_pg_panel_body($chat, $messageId, $panelId);
+    } finally {
+        unset($GLOBALS['wallet_status_timeout']);
+    }
+}
+
+function screen_pg_panel_body(int|string $chat, ?int $messageId, int $panelId): void
+{
     $canFull = admin_can(console_actor_id(), 'full');
     $panel = DB::one('SELECT * FROM pg_panels WHERE id=?', [$panelId]);
     if ($panel === null) {
@@ -8661,8 +10068,15 @@ function screen_pg_panel(int|string $chat, ?int $messageId, int $panelId): void
         . SEP . "\n";
     if (!$live['online']) {
         $text = $head
-            . '⚠️ خطا در برقراری ارتباط با پنل پاسارگاد (سرور در دسترس نیست یا اطلاعات '
-            . 'لاگین نامعتبر است).' . "\n\n"
+            . (str_contains((string) $live['error'], '401')
+                ? '🔑 <b>کلید API این پنل پذیرفته نشد (401)</b>' . "\n"
+                    . 'کلید منقضی یا باطل شده؛ از پنل پاسارگارد یک کلید تازه بگیر و '
+                    . 'با «✏️ ویرایش/کلید» جایگزین کن.' . "\n\n"
+                : (str_contains(mb_strtolower((string) $live['error']), 'timed out')
+                    ? '⏳ <b>پنل جواب نداد (تایم‌اوت)</b>' . "\n"
+                        . 'آدرس/تانل پنل را بررسی کن.' . "\n\n"
+                    : '⚠️ خطا در برقراری ارتباط با پنل پاسارگارد (سرور در دسترس نیست یا '
+                        . 'اطلاعات لاگین نامعتبر است).' . "\n\n"))
             . ($live['error'] !== '' ? 'جزئیات خطا: <code>'
                 . e(mb_substr(ops_log_safe_line((string) $live['error']), 0, 160)) . "</code>\n\n" : '')
             . '📡 وضعیت اتصال: قطع ❌' . "\n"
@@ -8716,7 +10130,7 @@ function screen_pg_panel(int|string $chat, ?int $messageId, int $panelId): void
         $rows[] = [btn('✏️ ویرایش نام / آدرس', 'ad:pg:' . $panelId . ':edit'),
             btn('🔑 تغییر کلید API', 'ad:pg:' . $panelId . ':key', null, 'success')];
         $rows[] = [btn('🌐 مسیر ورود مشتری', 'ad:pg:' . $panelId . ':loginpath')];
-        $rows[] = [btn('🗂 دسته', 'ad:pg:' . $panelId . ':cat')];
+        $rows[] = [btn('« بازگشت', 'ad:panel', null, 'danger')];
         $rows[] = [btn('⭐ پیش‌فرض', 'ad:pg:' . $panelId . ':default'),
             btn((int) $panel['active'] === 1 ? '🔴 خاموش کنید' : '🟢 روشن کنید',
                 'ad:pg:' . $panelId . ':toggle', null, 'danger')];
@@ -15000,7 +16414,7 @@ function panel_error_is_duplicate(Throwable $ex): bool
 }
 
 /** نام آزاد روی خود پنل (نه فقط دیتابیس ربات) */
-function panel_free_username(PgPanel $client, int $length = 8): string
+function panel_free_username(PgPanel|RbPanel $client, int $length = 8): string
 {
     for ($try = 0; $try < 6; $try++) {
         $candidate = random_panel_username($length);
@@ -15105,7 +16519,7 @@ function deliver_panel_order(array $order): array
             . 'در بخش محصول دکمهٔ «🎭 نقش پنل» را بزنید و یکی از نقش‌های خود پنل را انتخاب کنید.'];
     }
     $base = normalize_panel_url((string) $panelRow['url']);
-    $client = new PgPanel($panelRow);
+    $client = panel_client($panelRow);
     $username = '';
     $created = [];
     $lastError = '';
@@ -15121,12 +16535,23 @@ function deliver_panel_order(array $order): array
         }
         $password = panel_password(set_int('panel_pass_len', 12), $username);
         try {
+            /* گروه ربکا (اگر محصول روی پنل ربکا ساخته شده باشد) اعضایش همین
+               ادمین‌های تحویل‌شده‌اند. */
+            $rbGroup = 0;
+            $groupIds = json_decode((string) ($product['group_ids'] ?? '[]'), true);
+            if (is_array($groupIds) && $groupIds) {
+                $rbGroup = (int) $groupIds[0];
+            }
             $created = $client->create_admin($username, $password, $roleId, [
                 'users_limit' => $userCap,
                 /* مقدار صفر عمداً ارسال نمی‌شود؛ نقش پاسارگارد limit/expire را مالک است. */
                 'data_limit'  => (int) round($dataCapGb * 1024 ** 3),
                 'expire'      => $expireAt,
                 'note'        => (string) $product['name'],
+                /* فقط پنل ربکا این‌ها را می‌خواند؛ پاسارگارد نادیده می‌گیرد. */
+                'ip_limit'    => max(0, (int) ($product['device_limit'] ?? 0)),
+                'speed_limit' => max(0, (int) ($product['speed_limit_mbps'] ?? 0)),
+                'group_id'    => $rbGroup,
             ]);
             $lastError = '';
             $finalName = $username;
@@ -15472,7 +16897,7 @@ function settle_payment(array $order, string $source = 'wallet', int $adminId = 
         }
         if ($panelRow !== null) {
             try {
-                (new PgPanel($panelRow))->set_admin_users_limit((string) $panel['panel_username'], $cap);
+                (panel_client($panelRow))->set_admin_users_limit((string) $panel['panel_username'], $cap);
             } catch (Throwable $ex) {
                 order_mark((int) $order['id'], 'failed');
                 return [false, 'افزایش سقف روی پنل انجام نشد: ' . $ex->getMessage()
@@ -15971,6 +17396,17 @@ function wiz_start(int $uid, string $flow, array $steps, array $context = []): v
     wiz_render($uid, $state, $uid, null);
 }
 
+/**
+ * شروع ویزارد «بی‌صدا»: فقط state را می‌نشاند و هیچ پیامی نمی‌فرستد.
+ * برای جابه‌جایی میان دو ویزارد (مثل انتخاب پنل ربکا در ساخت محصول) لازم است،
+ * وگرنه یک پیام «گام ۱ از …» اضافی زیر صفحهٔ فعلی ظاهر می‌شود.
+ */
+function wiz_start_silent(int $uid, string $flow, array $steps, array $context = []): void
+{
+    State::set($uid, 'wiz', ['flow' => $flow, 'i' => 0, 'steps' => $steps,
+        'values' => [], 'ctx' => $context]);
+}
+
 function wiz_header(array $state): string
 {
     $i = (int) $state['i'];
@@ -15999,7 +17435,8 @@ function wiz_options(array $step, array $data): array
     if (is_string($spec) && $spec === 'panels') {
         $rows = [];
         foreach (DB::all('SELECT * FROM pg_panels WHERE active=1 ORDER BY is_default DESC, id') as $row) {
-            $rows[] = [btn('🔌 ' . (string) $row['name'], 'wiz:' . (int) $row['id'], null, 'success')];
+            $rows[] = [btn((panel_kind($row) === 'rebecca' ? '🟣 ' : '🔌 ') . (string) $row['name'],
+                'wiz:' . (int) $row['id'], null, 'success')];
         }
         if (!$rows) {
             $rows[] = [btn('➕ افزودن پنل پاسارگارد', 'ad:panel:new', null, 'danger')];
@@ -16023,6 +17460,14 @@ function wiz_options(array $step, array $data): array
                 null, 'danger')]];
         } else {
             $rows[] = [btn('🔄 به‌روزرسانی نقش‌های این پنل', 'wizrole:' . $panelId . ':refresh:0')];
+        }
+        return $rows;
+    }
+    if (is_string($spec) && $spec === 'rb_roles') {
+        $panelId = (int) ($data['ctx']['panel_id'] ?? 0);
+        $rows = $panelId > 0 ? rb_role_pick_rows($panelId) : [];
+        if (!$rows) {
+            return [[btn('🎭 نقشی موجود نیست — رفتن به پنل', 'ad:rb:roles:' . $panelId, null, 'danger')]];
         }
         return $rows;
     }
@@ -16081,6 +17526,30 @@ function wiz_pick(int $uid, mixed $value, int|string $chat, ?int $messageId): vo
             return;
         }
     }
+    /* انتخاب پنل در ساخت محصول: اگر پنل ربکا باشد، بقیهٔ گام‌ها فرق دارد
+       (نقش ربکا + IP + سرعت) و ادامهٔ ویزارد پاسارگارد معنا ندارد. */
+    if (($step['key'] ?? '') === 'panel_id'
+        && in_array((string) $data['flow'], ['prod_new', 'prod_new_unlimited'], true)) {
+        $chosen = DB::one('SELECT * FROM pg_panels WHERE id=?', [(int) $value]);
+        if ($chosen !== null && panel_kind($chosen) === 'rebecca') {
+            $mode = (string) $data['flow'] === 'prod_new_unlimited' ? 'unlimited' : 'metered';
+            $catId = (int) ($data['ctx']['cat_id'] ?? 0);
+            $carry = ['panel_id' => (int) $chosen['id'], 'cat_id' => $catId, 'mode' => $mode];
+            $steps = rb_product_steps($mode, $catId);
+            wiz_start_silent($uid, 'prod_new_rb_' . $mode, $steps, $carry);
+            $fresh = State::get($uid);
+            if ($fresh['state'] === 'wiz') {
+                $fresh['data']['values']['name'] = (string) ($data['values']['name'] ?? '');
+                $fresh['data']['values']['emoji'] = (string) ($data['values']['emoji'] ?? '');
+                /* نام و ایموجی قبلاً گرفته شده‌اند؛ مستقیم برو روی گام نقش. */
+                $fresh['data']['i'] = min(2, count($fresh['data']['steps']) - 1);
+                State::set($uid, 'wiz', $fresh['data']);
+                Tg::answer((string) $messageId, '🟣 پنل ربکا انتخاب شد — نقش این محصول را بزن');
+                wiz_render($uid, $fresh['data'], $chat, $messageId);
+            }
+            return;
+        }
+    }
     $data['values'][$step['key']] = $value;
     $data['i'] = $i + 1;
     if ($data['i'] < count($data['steps'])) {
@@ -16110,7 +17579,9 @@ function parse_step_value(array $step, string $raw): array
     return match ($step['kind']) {
         'int'   => to_int($raw) === null ? [false, null] : [true, to_int($raw)],
         'float' => to_float($raw) === null ? [false, null] : [true, to_float($raw)],
-        default => $raw === '' ? [false, null] : [true, mb_substr($raw, 0, 80)],
+        default => $raw === ''
+            ? (!empty($step['allow_empty']) ? [true, ''] : [false, null])
+            : [true, mb_substr($raw, 0, 80)],
     };
 }
 
@@ -16329,6 +17800,150 @@ function wiz_finish(int $uid, array $data): void
                 [btn('➕ محصول بعدی', 'ad:cat:' . $catId . ':new', null, 'success')],
                 [btn('« بازگشت به دسته', 'ad:cat:' . $catId, null, 'danger')],
             ]);
+            return;
+
+        case 'prod_new_rb_metered':
+        case 'prod_new_rb_unlimited': {
+            $mode = (string) $data['flow'] === 'prod_new_rb_unlimited' ? 'unlimited' : 'metered';
+            $panelId = (int) ($ctx['panel_id'] ?? 0);
+            $roleId = (int) ($values['role_id'] ?? 0);
+            $role = $roleId > 0 ? rb_role_get($roleId) : null;
+            if ($role === null || (int) $role['panel_id'] !== $panelId) {
+                Tg::send($uid, "❌ یک نقش از همین پنل ربکا انتخاب کنید؛ محصول ساخته نشد.",
+                    [[btn('🎭 نقش‌های این پنل', 'ad:rb:roles:' . $panelId, null, 'success')],
+                     [btn('📦 محصولات', 'ad:cats', null, 'danger')]]);
+                return;
+            }
+            /* IP/سرعت/سرویس از خودِ نقش خوانده می‌شود؛ مستقیم می‌رویم سراغ قیمت‌ها. */
+            $draft = [
+                'panel_id' => $panelId,
+                'cat_id' => (int) ($ctx['cat_id'] ?? 0),
+                'mode' => $mode,
+                'name' => trim((string) ($values['name'] ?? '')),
+                'emoji' => trim((string) ($values['emoji'] ?? '')),
+                'role_id' => $roleId,
+                'ip' => max(0, (int) ($role['ip_limit'] ?? 0)),
+                'speed' => max(0, (int) ($role['speed_limit'] ?? 0)),
+            ];
+            $priceSteps = $mode === 'unlimited'
+                ? [step_def('hourly_price', "🏷 <b>قیمت ساعتی خودِ پنل</b> (اجارهٔ پنل، تومان در ساعت)\n"
+                        . '<i>۰ = اجارهٔ ساعتی ندارد.</i>', 'int', 0, '🏷 اجارهٔ ساعتی پنل'),
+                   step_def('per_user_price', "👤 <b>قیمت ساعتی هر کاربرِ آنلاین</b> (تومان در ساعت)\n"
+                        . '<i>۰ = بابت کاربر چیزی گرفته نمی‌شود.</i>', 'int', 0, '👤 نرخ هر کاربر آنلاین')]
+                : [step_def('per_gb_price', "💵 <b>قیمت هر گیگ مصرف</b> (تومان)\n"
+                        . '<i>کسر فقط به ازای مصرف واقعی؛ هر گیگ کامل یک بار.</i>',
+                    'int', 5000, '💵 قیمت هر گیگ')];
+            wiz_start($uid, 'prod_new_rb_price', $priceSteps, ['draft' => $draft]);
+            return;
+        }
+
+        case 'prod_new_rb_price': {
+            $d = (array) ($ctx['draft'] ?? []);
+            rb_product_create($uid, $d, $values);
+            return;
+        }
+
+        case 'rb_panel':
+            panel_save_rebecca($uid,
+                (string) ($values['name'] ?? ''),
+                (string) ($values['url'] ?? ''),
+                (string) ($values['api_key'] ?? ''),
+                (string) ($values['dashboard_path'] ?? '/dashboard/'));
+            return;
+
+        case 'rb_key':
+            $panelId = (int) ($ctx['panel_id'] ?? 0);
+            if ($panelId > 0 && trim((string) ($values['api_key'] ?? '')) !== '') {
+                DB::exec('UPDATE pg_panels SET api_key=? WHERE id=?',
+                    [trim((string) $values['api_key']), $panelId]);
+                $row = DB::one('SELECT * FROM pg_panels WHERE id=?', [$panelId]);
+                [$okCred, $noteCred] = $row ? panel_test($row) : [false, 'پنل پیدا نشد'];
+                Tg::send($uid, ($okCred ? '✅ ' : '❌ ')
+                    . e(mb_substr(str_replace("\n", ' · ', $noteCred), 0, 200)));
+            }
+            screen_rb_panel($uid, null, $panelId);
+            return;
+
+        case 'rb_path':
+            $panelId = (int) ($ctx['panel_id'] ?? 0);
+            $path = panel_dashboard_path_normalize((string) ($values['dashboard_path'] ?? '')) ?? '/dashboard/';
+            if ($panelId > 0) {
+                DB::exec('UPDATE pg_panels SET dashboard_path=? WHERE id=?', [$path, $panelId]);
+            }
+            screen_rb_panel($uid, null, $panelId);
+            return;
+
+        case 'rb_limit_ask': {
+            $scope = (string) ($ctx['scope'] ?? 'prod');
+            $field = (string) ($ctx['field'] ?? 'speed');
+            $max = $field === 'speed' ? 10000 : 100;
+            $value = rb_limit_input((string) ($values['value'] ?? ''), $max);
+            $draft = (array) ($ctx['draft'] ?? []);
+            if ($value < 0) {
+                /* ورودی نامعتبر: همان پرسش دوباره، بدون گم‌شدن مقادیر قبلی */
+                wiz_start($uid, 'rb_limit_ask', rb_limit_ask_steps($field), $ctx);
+                return;
+            }
+            if ($scope === 'preset') {
+                $panelId = (int) ($ctx['panel_id'] ?? 0);
+                $base = (string) ($ctx['base'] ?? 'standard');
+                /* پیش‌نویس از ctx می‌آید (State با باز شدن پرسش عوض شده) */
+                $d = (array) ($ctx['draft'] ?? []);
+                if ($d === []) {
+                    $d = rb_preset_state($uid, $panelId, $base);
+                }
+                $d['panel_id'] = $panelId;
+                $d['base'] = $base;
+                if ($field === 'speed') {
+                    $d['speed'] = $value;
+                } else {
+                    $d['ip'] = $value;
+                }
+                rb_preset_save_state($uid, $d);
+                screen_rb_preset($uid, null, $panelId, $base);
+                return;
+            }
+            if ($scope === 'role') {
+                $panelId = (int) ($ctx['panel_id'] ?? 0);
+                $roleId = (int) ($ctx['role_id'] ?? 0);
+                $speed = (int) ($draft['speed_limit'] ?? 0);
+                $ip = (int) ($draft['ip_limit'] ?? 0);
+                if ($field === 'speed') {
+                    $speed = $value;
+                } else {
+                    $ip = $value;
+                }
+                $draft['speed_limit'] = $speed;
+                $draft['ip_limit'] = $ip;
+                rb_role_store_draft($uid, $panelId, rb_role_permission_keys($draft),
+                    rb_role_service_ids($draft), $speed, $ip,
+                    (string) ($draft['name'] ?? ''), $roleId);
+                screen_rb_role_editor($uid, null, $panelId, $roleId);
+                return;
+            }
+            $draft[$field === 'speed' ? 'speed' : 'ip'] = $value;
+            State::set($uid, 'rb_limits', $draft);
+            screen_rb_limits($uid, null);
+            return;
+        }
+
+        case 'rb_role_name':
+            $panelId = (int) ($ctx['panel_id'] ?? 0);
+            $roleName = trim((string) ($values['name'] ?? ''));
+            if ($panelId <= 0 || $roleName === '') {
+                Tg::send($uid, 'نام نقش خالی بود؛ دوباره بسازید.',
+                    [[btn('🎭 نقش‌ها', 'ad:rb:roles:' . $panelId, null, 'danger')]]);
+                return;
+            }
+            $roleId = DB::exec('INSERT INTO rb_roles(panel_id, name, role, permissions, services, '
+                . 'users_limit, speed_limit, ip_limit, note, active, created_at) '
+                . 'VALUES(?,?,?,?,?,?,?,?,?,1,?)',
+                [$panelId, mb_substr($roleName, 0, 60), 'standard',
+                 json_encode(['users.create', 'users.delete', 'users.reset_usage', 'users.revoke',
+                     'users.manage_speed_limit', 'users.manage_ip_limit']),
+                 '[]', 0, 0, 0, '', now_ts()]);
+            State::clear($uid);
+            screen_rb_role_editor($uid, null, $panelId, (int) $roleId);
             return;
 
         case 'panel_pass':
@@ -16888,7 +18503,7 @@ function wiz_finish(int $uid, array $data): void
 function auto_role_id(array $panelRow): int
 {
     try {
-        $client = new PgPanel($panelRow);
+        $client = panel_client($panelRow);
         foreach (roles_normalize($client->roles()) as $role) {
             if (empty($role['owner'])) {
                 return (int) ($role['id'] ?? 0);
@@ -17774,6 +19389,18 @@ function handle_callback_inner(array $cb): void
             }
             return;
         }
+        if ($how === 'custom' && product_panel_is_rebecca($product)) {
+            /* پنل ربکا نام کاربری دلخواه ندارد؛ اگر دکمهٔ قدیمی زده شد،
+               رندوم ساخته می‌شود و همان لحظه سفارش شروع می‌شود. */
+            Tg::answer($cbId, '🎲 برای پنل ربکا نام کاربری رندوم ساخته شد');
+            $name = random_panel_username();
+            if ($mode === 'trial') {
+                start_trial_order($uid, $chatId, $messageId, $productId, $name);
+            } else {
+                start_panel_order($uid, $chatId, $messageId, $productId, $name, $unlimitedUsers);
+            }
+            return;
+        }
         if ($how === 'custom') {
             State::set($uid, 'panel_username', [
                 'mode' => $mode, 'product' => $productId, 'unlimited_users' => $unlimitedUsers,
@@ -17987,12 +19614,13 @@ function handle_callback_inner(array $cb): void
             }
             if ($productId > 0) {
                 [$roleOk, $roleWhy] = product_set_role($productId, $roleId, $panelId);
-                Tg::answer($cbId, $roleOk ? '✅ نقش تنظیم شد' : 'نقش قابل انتخاب نیست', !$roleOk);
                 if (!$roleOk) {
-                    Tg::send($chatId, '❌ ' . $roleWhy);
+                    /* یک پیام، یک توضیح — نه توست + پیام تکراری */
+                    Tg::answer($cbId, '❌ ' . strip_tags($roleWhy), true);
                     screen_roles($chatId, $messageId, $panelId, $productId);
                     return;
                 }
+                Tg::answer($cbId, '✅ نقش تنظیم شد');
                 screen_product_admin($chatId, $messageId, $productId);
                 return;
             }
@@ -18924,8 +20552,91 @@ function handle_callback_inner(array $cb): void
             screen_backup($chatId, $messageId);
             return;
         case 'panel':
+            if (($parts[2] ?? '') === 'new') {
+                Tg::show($chatId, $messageId,
+                    "🔌 <b>افزودن پنل</b>\n\n"
+                    . 'پنل تو کدام است؟' . "\n"
+                    . '· <b>پاسارگارد</b> — اتصال با کلید API' . "\n"
+                    . '· <b>ربکا</b> — اتصال با یوزرنیم و رمز ادمین' . "\n\n"
+                    . '<i>هر پنلی که خودت داری را همین‌جا اضافه کن؛ ربات به هیچ پنلی از پیش وصل نیست.</i>',
+                    [[btn('🔑 پاسارگارد (API Key)', 'ad:pg:new', null, 'success')],
+                     [btn('🟣 ربکا (یوزرنیم/رمز)', 'ad:rb:new', null, 'primary')],
+                     [btn('« پنل‌ها', 'ad:panel', null, 'danger')]]);
+                return;
+            }
             screen_pg_panels($chatId, $messageId);
             return;
+        case 'rb':
+            rb_route($chatId, $messageId, $parts);
+            return;
+        case 'rbl': {
+            $what = (string) ($parts[2] ?? '');
+            /* «پرسیدنِ» سقف سرعت/IP هم از داخل نقش می‌آید هم از ساخت محصول،
+               پس پیش از بررسی وضعیت ساخت محصول رسیدگی می‌شود. */
+            if ($what === 'ask') {
+                $scope = (string) ($parts[3] ?? '');
+                $askPanel = (int) ($parts[4] ?? 0);
+                $askRole = (int) ($parts[5] ?? 0);
+                $field = (string) ($parts[6] ?? '');
+                if (!in_array($field, ['speed', 'ip'], true)) {
+                    screen_rb_limits($chatId, $messageId);
+                    return;
+                }
+                if ($scope === 'role') {
+                    [, $draft] = rb_role_draft($uid, $askPanel, $askRole);
+                    wiz_start($uid, 'rb_limit_ask', rb_limit_ask_steps($field),
+                        ['scope' => 'role', 'panel_id' => $askPanel, 'role_id' => $askRole,
+                         'field' => $field, 'draft' => $draft]);
+                    return;
+                }
+                $draft = rb_limits_state($uid);
+                if ($draft === null) {
+                    Tg::show($chatId, $messageId, 'این مرحله منقضی شد؛ دوباره محصول را بسازید.',
+                        [[btn('📦 محصولات', 'ad:cats', null, 'danger')]]);
+                    return;
+                }
+                wiz_start($uid, 'rb_limit_ask', rb_limit_ask_steps($field),
+                    ['scope' => 'prod', 'panel_id' => 0, 'role_id' => 0,
+                     'field' => $field, 'draft' => $draft]);
+                return;
+            }
+            $d = rb_limits_state($uid);
+            if ($d === null) {
+                Tg::show($chatId, $messageId, 'این مرحله منقضی شد؛ دوباره محصول را بسازید.',
+                    [[btn('📦 محصولات', 'ad:cats', null, 'danger')]]);
+                return;
+            }
+            if ($what === 'ip' || $what === 'sp') {
+                $d[$what === 'ip' ? 'ip' : 'speed'] = max(0, (int) ($parts[3] ?? 0));
+                State::set($uid, 'rb_limits', $d);
+                screen_rb_limits($chatId, $messageId);
+                return;
+            }
+            if ($what === 'go') {
+                $mode = (string) ($d['mode'] ?? 'metered');
+                /* حجمی = فقط «به ازای مصرف» (قیمت هر گیگ)؛ ساعتی هیچ‌جای این
+                   مسیر پرسیده نمی‌شود. نامحدود = اجارهٔ ساعتی خودِ پنل +
+                   قیمت هر کاربرِ آنلاین. هر مرحله فقط به مدل خودش وصل است. */
+                $steps = $mode === 'unlimited'
+                    ? [step_def('hourly_price', "🏷 <b>قیمت ساعتی خودِ پنل</b> (اجارهٔ پنل، تومان در ساعت)\n"
+                            . 'این مبلغ بابت خودِ پنل است، جدا از قیمت هر کاربرِ آنلاین.' . "\n"
+                            . '<i>۰ = اجارهٔ ساعتی ندارد.</i>',
+                        'int', 0, '🏷 اجارهٔ ساعتی پنل'),
+                       step_def('per_user_price', "👤 <b>قیمت ساعتی هر کاربرِ آنلاین</b> (تومان در ساعت)\n"
+                            . 'فقط ساعت‌هایی که کاربر واقعاً آنلاین است حساب می‌شود.' . "\n"
+                            . '<i>۰ = بابت کاربر چیزی گرفته نمی‌شود.</i>',
+                        'int', 0, '👤 نرخ هر کاربر آنلاین')]
+                    : [step_def('per_gb_price', "💵 <b>قیمت هر گیگ مصرف</b> (تومان)\n"
+                            . 'کسر فقط به ازای مصرف واقعی همین پنل است؛ هر گیگ کامل یک بار.' . "\n"
+                            . '<i>این محصول قیمت ساعتی ندارد.</i>',
+                        'int', 5000, '💵 قیمت هر گیگ')];
+                State::clear($uid);
+                wiz_start($uid, 'prod_new_rb_price', $steps, ['draft' => $d]);
+                return;
+            }
+            screen_rb_limits($chatId, $messageId);
+            return;
+        }
         case 'pg':
             $what = $parts[2] ?? '';
             if ($what === 'new') {
@@ -19434,6 +21145,11 @@ function handle_message_inner(array $message): void
             wiz_advance($message);
             return;
 
+        case 'rb_ask':
+            /* تنظیم درجای نقش ربکا: مقدار را می‌نشاند و همان پیام را ویرایش می‌کند */
+            rb_role_ask_apply($message);
+            return;
+
         case 'help_search':
             State::clear($uid);
             $hits = help_matches($text, admin_can($uid, 'full'));
@@ -19917,7 +21633,7 @@ function panel_usage_bytes(array $panelRow, int $adminId, string $username = '')
         /* ردیف قدیمی بدون نام کاربری پنل: نام ادمین از خود پنل و دقیقاً با
            همان شناسه پیدا می‌شود تا مصرفش از قلم نیفتد (هرگز آمار کل پنل). */
         try {
-            $resolver = new PgPanel($panelRow);
+            $resolver = panel_client($panelRow);
             $username = $resolver->admin_username_by_id($adminId);
             log_line('info', 'sold panel username repaired from panel',
                 ['pg_panel' => (int) ($panelRow['id'] ?? 0), 'admin_id' => $adminId]);
@@ -19932,7 +21648,7 @@ function panel_usage_bytes(array $panelRow, int $adminId, string $username = '')
         return null;   // لینک پنل قطع است؛ تلاش بعدی بعد از دورهٔ خنک‌شدن
     }
     try {
-        $client = new PgPanel($panelRow);
+        $client = panel_client($panelRow);
         $data = $client->usage($adminId, $username);
     } catch (Throwable $ex) {
         log_line('warning', 'usage fetch failed: ' . $ex->getMessage(),
@@ -19978,7 +21694,7 @@ function panel_usage_bytes(array $panelRow, int $adminId, string $username = '')
  * جمع مصرف همهٔ کاربران یک ادمین (صفحه‌به‌صفحه، با هر تعداد کاربر).
  * خروجی null یعنی فهرست قابل اعتماد خوانده نشد.
  */
-function panel_users_traffic_sum(PgPanel $client, string $username, bool $bestEffort = false): ?array
+function panel_users_traffic_sum(PgPanel|RbPanel $client, string $username, bool $bestEffort = false): ?array
 {
     try {
         $rows = $client->users_of_all($username);
@@ -20156,6 +21872,14 @@ function panel_charge_once_inner(array $panel, int $usedBytes, bool $hourlyEnabl
         return $out;   // پنل تست و پنل نامحدود هیچ صورتحساب محلی ندارند
     }
     $panel = panel_sync_prices($panel);
+    /* پنل حجمیِ ربکا فقط «به ازای مصرف» است: اگر روی محصول/پنل عدد ساعتیِ
+       قدیمی مانده باشد، هرگز کسر ساعتی انجام نمی‌شود. */
+    if ($hourlyEnabled) {
+        $pgRowForKind = panel_pg_row($panel);
+        if ($pgRowForKind !== null && panel_kind($pgRowForKind) === 'rebecca') {
+            $hourlyEnabled = false;
+        }
+    }
     $amounts = panel_meter_amounts($panel, $usedBytes, $hourlyEnabled, $perGbEnabled);
     $charge = $amounts['gb_cost'] + $amounts['hours_cost'];
     $note = [];
@@ -20310,7 +22034,7 @@ function unlimited_online_sample_panel(array $panel, ?int $at = null): array
     if ($panelId <= 0 || $adminUsername === '' || $pgRow === null) {
         throw new PanelError('live billing panel mapping is incomplete');
     }
-    $client = new PgPanel($pgRow);
+    $client = panel_client($pgRow);
     $users = $client->users_of_all($adminUsername);
     $observations = [];
     foreach ($users as $user) {
@@ -20742,7 +22466,7 @@ function delete_trial_panel(array $panel, string $reason = 'پایان زمان 
         ? DB::one('SELECT * FROM pg_panels WHERE id=?', [(int) $panel['pg_panel_id']]) : null;
     if ($panelRow !== null) {
         try {
-            (new PgPanel($panelRow))->delete_admin_with_users($username);
+            (panel_client($panelRow))->delete_admin_with_users($username);
         } catch (Throwable $ex) {
             $message = $ex->getMessage();
             // 404 یعنی از قبل نیست — برای ما یعنی کار تمام است
@@ -21000,7 +22724,7 @@ function device_owner_report_text(string $configUser, int $devices, int $maxDevi
 }
 
 /** بررسی دوبارهٔ یک کانفیگ از API پیش از هر اکشن (جلوگیری از مسدودی کاذب) */
-function device_recheck(PgPanel $client, string $username, int $maxDevices): array
+function device_recheck(PgPanel|RbPanel $client, string $username, int $maxDevices): array
 {
     try {
         $fresh = $client->user_info($username);
@@ -21046,7 +22770,7 @@ function device_guard_unban(bool $verbose = false): int
             $pgRow = panel_pg_row($panelForRestriction);
             if ($pgRow !== null) {
                 try {
-                    (new PgPanel($pgRow))->set_user_status((string) $row['username'], 'active');
+                    (panel_client($pgRow))->set_user_status((string) $row['username'], 'active');
                 } catch (Throwable $ex) {
                     log_line('warning', 'unlimited device release failed: ' . $ex->getMessage());
                     continue;
@@ -21070,7 +22794,7 @@ function device_guard_unban(bool $verbose = false): int
             if ($pgRow !== null) {
                 try {
                     /* فقط همین username روی پنل فعال می‌شود */
-                    (new PgPanel($pgRow))->set_user_status((string) $row['username'], 'active');
+                    (panel_client($pgRow))->set_user_status((string) $row['username'], 'active');
                 } catch (Throwable $ex) {
                     /* پنل در دسترس نیست: ردیف می‌ماند و دقیقهٔ بعد دوباره تلاش می‌شود */
                     log_line('warning', 'device unban failed: ' . $ex->getMessage());
@@ -21140,7 +22864,7 @@ function device_guard_detect(bool $verbose = false): array
         if ($pgRow === null) {
             continue;
         }
-        $client = new PgPanel($pgRow);
+        $client = panel_client($pgRow);
         try {
             /* GET /api/users?admin=… — فقط خواندن */
             $users = $client->users_of($panelUsername, 500);
@@ -21277,7 +23001,7 @@ function panel_api_status(array $panelRow, int $adminId, string $status, string 
     $old = $GLOBALS['wallet_status_timeout'] ?? null;
     $GLOBALS['wallet_status_timeout'] = 4;
     try {
-        (new PgPanel($panelRow))->set_status($username !== '' ? $username : $adminId, $status);
+        (panel_client($panelRow))->set_status($username !== '' ? $username : $adminId, $status);
         return true;
     } catch (Throwable $ex) {
         log_line('warning', 'set_status failed: ' . $ex->getMessage());
@@ -23561,16 +25285,12 @@ function hourly_row_is_online(array $user, int $at): bool
     if ($connections > 0) {
         return true;
     }
-    $onlineAt = $user['online_at'] ?? $user['last_online'] ?? null;
-    if ($onlineAt === null || $onlineAt === '') {
-        return false;
+    if (array_key_exists('is_online', $user) && !empty($user['is_online'])) {
+        return true;                    // فیلد رسمی «الان آنلاین است»
     }
-    $ts = is_numeric($onlineAt) ? (int) $onlineAt : (int) strtotime((string) $onlineAt);
+    $ts = panel_datetime_ts($user['online_at'] ?? ($user['last_online'] ?? null));
     if ($ts <= 0) {
         return false;
-    }
-    if ($ts > 100000000000) {          // میلی‌ثانیه
-        $ts = intdiv($ts, 1000);
     }
     return $at - $ts <= HOURLY_FRESH_SECONDS;
 }
@@ -23606,18 +25326,27 @@ function hourly_scan_panel(array $panel, ?int $at = null, ?callable $fetchOnline
     }
     if ($adminUsername === '' && (int) ($panel['panel_admin_id'] ?? 0) > 0) {
         try {
-            $adminUsername = (new PgPanel($pgRow))->admin_username_by_id((int) $panel['panel_admin_id']);
+            $adminUsername = (panel_client($pgRow))->admin_username_by_id((int) $panel['panel_admin_id']);
         } catch (Throwable $ex) {
             $out['error'] = 'admin username unknown';
             return $out;
         }
     }
     $window = hourly_window_start($at);
+    /* زمانِ مرجع برای سنجش تازگی، ساعتِ خودِ پنل است؛ ربکا زمان را بدون
+       تایم‌زون می‌دهد و اختلاف ساعت سرور با پنل نباید «آنلاین» را آفلاین کند. */
+    $clockAt = $at;
     try {
+        $client = panel_client($pgRow);
+        if ($client instanceof RbPanel) {
+            $panelNow = $client->panel_now_ts();
+            if ($panelNow !== null && $panelNow > 0) {
+                $clockAt = $panelNow;
+            }
+        }
         if ($fetchOnline !== null) {
             $users = $fetchOnline($adminUsername);
         } else {
-            $client = new PgPanel($pgRow);
             $users = $client->online_users_of($adminUsername);
         }
     } catch (Throwable $ex) {
@@ -23627,7 +25356,7 @@ function hourly_scan_panel(array $panel, ?int $at = null, ?callable $fetchOnline
     $out['users'] = count($users);
     foreach ($users as $user) {
         $clientId = (int) ($user['id'] ?? 0);
-        if ($clientId <= 0 || !hourly_row_is_online($user, $at)) {
+        if ($clientId <= 0 || !hourly_row_is_online($user, $clockAt)) {
             continue;
         }
         $out['seen']++;
@@ -23737,7 +25466,7 @@ function hourly_close_window(array $panel, int $window, ?int $at = null,
     $adminUsername = trim((string) ($panel['panel_username'] ?? ''));
     if ($adminUsername === '') {
         try {
-            $adminUsername = (new PgPanel($pgRow))->admin_username_by_id((int) ($panel['panel_admin_id'] ?? 0));
+            $adminUsername = (panel_client($pgRow))->admin_username_by_id((int) ($panel['panel_admin_id'] ?? 0));
         } catch (Throwable $ex) {
             return array_merge($out, ['state' => 'error', 'error' => 'admin username unknown']);
         }
@@ -23748,7 +25477,7 @@ function hourly_close_window(array $panel, int $window, ?int $at = null,
         if ($fetchUsers !== null) {
             $users = $fetchUsers($adminUsername);
         } else {
-            $client = new PgPanel($pgRow);
+            $client = panel_client($pgRow);
             $users = $client->users_of_all($adminUsername);
         }
     } catch (Throwable $ex) {
@@ -23950,7 +25679,7 @@ function hourly_reactivate_scan(array $panel, ?int $at = null,
         return $out;
     }
     try {
-        $client = new PgPanel($pgRow);
+        $client = panel_client($pgRow);
         foreach ($back as $clientId => $username) {
             $connections = $isOnline !== null
                 ? (int) $isOnline($clientId)
@@ -29628,8 +31357,29 @@ function roles_cache(int $panelId, bool $refresh = false): array
     if ($row === null) {
         return [];
     }
+    /* پنل ربکا نقشِ API ندارد؛ نقش‌هایش همان چیزی است که در ربات برای همین
+       پنل ساخته شده (جدول rb_roles). بدون این شاخه، صفحهٔ «🎭 نقش پنل» همیشه
+       خالی می‌ماند و محصول بدون نقش قابل تحویل نیست. */
+    if (panel_kind($row) === 'rebecca') {
+        $clean = [];
+        foreach (rb_roles_all($panelId) as $role) {
+            $rid = (int) ($role['id'] ?? 0);
+            if ($rid <= 0) {
+                continue;
+            }
+            $clean[] = [
+                'id' => $rid,
+                'name' => trim((string) ($role['name'] ?? '')) !== ''
+                    ? trim((string) $role['name']) : ('نقش ' . $rid),
+                'owner' => false,
+                'active' => true,
+            ];
+        }
+        set_put($key, json_encode($clean, JSON_UNESCAPED_UNICODE));
+        return $clean;
+    }
     try {
-        $client = new PgPanel($row);
+        $client = panel_client($row);
         $clean = roles_normalize($client->roles());
         /* حتی پاسخ خالی هم ذخیره می‌شود؛ نقش حذف‌شده از لیست قدیمی برنمی‌گردد. */
         set_put($key, json_encode($clean, JSON_UNESCAPED_UNICODE));
@@ -29779,21 +31529,30 @@ function screen_roles(int|string $chat, ?int $messageId, int $panelId, int $prod
             [[btn('« پنل‌ها', 'ad:panel', null, 'danger')]]);
         return;
     }
+    $isRebecca = panel_kind($panel) === 'rebecca';
     $roles = roles_cache($panelId);
     $text = '🎭 <b>نقش‌های ' . e((string) $panel['name']) . "</b>\n\n";
     if (!$roles) {
-        $text .= "نقش فعالی خوانده نشد.\n"
-            . '<i>ارتباط API و وضعیت نقش‌ها را روی پنل بررسی کنید.</i>';
-        Tg::show($chat, $messageId, $text, [
-            [btn('🔄 خواندن زنده از پنل', 'ad:role:' . $panelId . ':refresh:' . $productId,
+        $text .= $isRebecca
+            ? "هنوز برای این پنل ربکا نقشی ساخته نشده.\n"
+                . '<i>نقش‌های ربکا در «🗂 پنل‌های من → ربکا → 🎭 نقش‌های این پنل» ساخته می‌شوند؛ '
+                . 'بعد همین‌جا انتخابشان کن.</i>'
+            : "نقش فعالی خوانده نشد.\n"
+                . '<i>ارتباط API و وضعیت نقش‌ها را روی پنل بررسی کنید.</i>';
+        Tg::show($chat, $messageId, $text, $isRebecca
+            ? [[btn('🎭 ساخت/دیدن نقش‌های این پنل', 'ad:rb:roles:' . $panelId, null, 'success')],
+               [btn('🔄 خواندن دوباره', 'ad:role:' . $panelId . ':refresh:' . $productId)],
+               [btn('« بازگشت', $productId ? 'ad:prod:' . $productId : 'ad:pg:' . $panelId, null, 'danger')]]
+            : [[btn('🔄 خواندن زنده از پنل', 'ad:role:' . $panelId . ':refresh:' . $productId,
                 null, 'success')],
-            [btn('🧪 تست پنل', 'ad:pg:' . $panelId . ':test')],
-            [btn('« بازگشت', $productId ? 'ad:prod:' . $productId : 'ad:pg:' . $panelId, null, 'danger')],
-        ]);
+               [btn('🧪 تست پنل', 'ad:pg:' . $panelId . ':test')],
+               [btn('« بازگشت', $productId ? 'ad:prod:' . $productId : 'ad:pg:' . $panelId, null, 'danger')]]);
         return;
     }
     $text .= 'تعداد نقش‌های فعال: <b>' . fa_digits(count($roles)) . "</b>\n"
-        . 'فهرست مستقیماً از API پنل خوانده شده است.';
+        . ($isRebecca
+            ? 'فهرست، نقش‌های ساخته‌شده در ربات برای همین پنل ربکاست.'
+            : 'فهرست مستقیماً از API پنل خوانده شده است.');
     if ($productId > 0) {
         $current = (int) (product_get($productId)['role_id'] ?? 0);
         $text .= "\n\nنقش فعلی این محصول: " . role_title($panelId, $current);
@@ -30013,7 +31772,7 @@ function screen_find_panel(int|string $chat, ?int $messageId, int $panelId): voi
         . "\n"
         . '📅 تاریخ ساخت: ' . fa_ts((int) ($panel['created_at'] ?? 0)) . "\n"
         . '⌛️ تاریخ انقضا: ' . fa_ts((int) ($panel['expires_at'] ?? 0)) . "\n"
-        . '📱 دستگاه مجاز: ' . fa_digits((int) ($panel['device_limit'] ?? 0)) . "\n"
+        . '📱 دستگاه مجاز: ' . limit_text((int) ($panel['device_limit'] ?? 0)) . "\n"
         . '👥 سقف کاربر (User Limit): ' . fa_digits((int) ($panel['max_users'] ?? 0)) . "\n"
         . '🌐 سرور/نود: ' . $server . "\n"
         . '👤 مالک در تلگرام: ' . $ownerLabel . "\n";
@@ -30132,7 +31891,7 @@ function admin_panel_user_limit(int $panelId, int $delta): array
     $panelRow = panel_pg_row($panel);
     if ($panelRow !== null) {
         try {
-            (new PgPanel($panelRow))->set_admin_users_limit((string) $panel['panel_username'], $next);
+            (panel_client($panelRow))->set_admin_users_limit((string) $panel['panel_username'], $next);
         } catch (Throwable $ex) {
             $note = "\n⚠️ روی سرور پنل اعمال نشد: " . mb_substr($ex->getMessage(), 0, 120);
         }
@@ -30175,7 +31934,7 @@ function admin_panel_extend(int $panelId, int $gigs, int $days, int $adminId = 0
             if ((int) ($panel['data_cap'] ?? 0) >= 0) {
                 $fields['data_limit'] = $cap;
             }
-            (new PgPanel($panelRow))->update_admin((string) $panel['panel_username'], $fields);
+            (panel_client($panelRow))->update_admin((string) $panel['panel_username'], $fields);
         } catch (Throwable $ex) {
             $note = "\n⚠️ روی سرور پنل اعمال نشد: " . mb_substr($ex->getMessage(), 0, 120);
         }
@@ -30215,7 +31974,7 @@ function admin_panel_delete(int $panelId, int $adminId = 0): array
     $apiOk = true;
     if ($panelRow !== null) {
         try {
-            (new PgPanel($panelRow))->delete_admin_with_users($username);
+            (panel_client($panelRow))->delete_admin_with_users($username);
         } catch (Throwable $ex) {
             $apiOk = str_contains($ex->getMessage(), '404');
             if (!$apiOk) {
@@ -30823,12 +32582,12 @@ function screen_settings(int|string $chat, ?int $messageId, string $group = 'hom
               btn('🪪 تنظیمات احراز هویت (KYC)', 'ad:setg:kyc')],
              [btn('💳 درگاه‌های پرداخت', 'ad:pay', null, 'success'),
               btn('🏷 کد تخفیف و دعوت دوستان', 'ad:setg:gift')],
-             [btn('💾 بکاپ و گزارشات', 'ad:setg:data'),
+             [btn('🗄 بکاپ و گزارشات', 'ad:setg:data'),
               btn('👑 تعیین مالک و ادمین‌ها', 'ad:setg:owners')],
              [btn('📱 کنترل دستگاه‌ها', 'ad:setg:devices'),
               btn('🧩 اسلات‌ها', 'ad:slots')],
              [btn('📝 متن دکمه‌های منو', 'ad:setg:texts'),
-              btn('📢 گزارش و پشتیبانی', 'ad:setg:report')],
+              btn('📢 پشتیبانی و کانال', 'ad:setg:report')],
              [btn('⬆️ بروزرسانی ربات', 'ad:upd', null, 'primary')],
              [btn('« بازگشت به مدیریت', 'ad:home', null, 'danger')]]);
         return;
@@ -30858,14 +32617,15 @@ function screen_settings(int|string $chat, ?int $messageId, string $group = 'hom
         /* بکاپ و گزارشات */
         $last = (int) set_get('last_backup_at', '0');
         Tg::show($chat, $messageId,
-            "💾 <b>بکاپ و گزارشات</b>\n" . SEP . "\n"
+            "🗄 <b>بکاپ و گزارشات</b>\n" . SEP . "\n"
             . '📢 گروه گزارشات: ' . (report_ready() ? '✅ تنظیم شده' : '🔴 تنظیم نشده') . "\n"
             . '💾 بکاپ خودکار: ' . (set_bool('backup_on', true) ? '🟢 روشن' : '🔴 خاموش')
             . ' — ساعت ' . fa_digits(max(0, min(23, set_int('backup_at_hour', 0)))) . "\n"
             . '⏱ آخرین بکاپ: ' . fa_ts($last) . "\n" . SEP . "\n"
-            . '<i>بکاپ هر ۲۴ ساعت یک‌بار و فقط داده‌ها است؛ آمادهٔ بازیابی.</i>',
-            [[btn('📢 تنظیم گپ گزارشات', 'ad:report', null, 'success'),
-              btn('💾 بکاپ', 'ad:backup')],
+            . '<i>این تنها جای بکاپ و گزارشات است؛ هر دو از همین‌جا مدیریت می‌شوند.'
+            . ' بکاپ هر ۲۴ ساعت یک‌بار و فقط داده‌ها است.</i>',
+            [[btn('💾 تنظیمات بکاپ', 'ad:backup', null, 'success'),
+              btn('📢 تنظیم گپ گزارشات', 'ad:report')],
              [btn('« تنظیمات', 'ad:setg:home', null, 'danger')]]);
         return;
     }
@@ -31027,15 +32787,17 @@ function screen_backup(int|string $chat, ?int $messageId, string $notice = ''): 
     if ($notice !== '') {
         $text .= "\n\n" . e($notice);
     }
+    /* v3.24.0 — همهٔ کنترل‌ها یک‌جا و بدون دکمهٔ تکراری؛ ورود تنها از
+       «⚙️ تنظیمات ← 🗄 بکاپ و گزارشات» است. */
     Tg::show($chat, $messageId, $text, [
-        [btn('📤 بکاپ فوری', 'ad:backup:now', null, 'success')],
-        [btn($on ? '🔴 خاموش کنید' : '🟢 روشن کنید', 'ad:tgl:backup_on:backup', null,
-            $on ? 'danger' : 'success'),
-         btn('⏰ ساعت بکاپ', 'ad:set:backup_at_hour')],
-        [btn('📢 گروه بکاپ', 'ad:set:backup_chat')],
+        [btn('📤 بکاپ فوری', 'ad:backup:now', null, 'success'),
+         btn($on ? '🔴 خاموش کنید' : '🟢 روشن کنید', 'ad:tgl:backup_on:backup', null,
+            $on ? 'danger' : 'success')],
+        [btn('⏰ ساعت بکاپ', 'ad:set:backup_at_hour'),
+         btn('📢 گروه بکاپ', 'ad:set:backup_chat')],
         [btn(backup_with_env() ? '🔴 بدون فایل تنظیمات' : '🟢 همراه فایل تنظیمات',
             'ad:tgl:backup_env:backup', null, backup_with_env() ? 'danger' : 'success')],
-        [btn('« مدیریت', 'ad:home', null, 'danger')],
+        [btn('« بکاپ و گزارشات', 'ad:setg:data', null, 'danger')],
     ]);
 }
 
@@ -31358,6 +33120,1483 @@ function user_discount_amount(int $tgId, int $price): int
     return (int) floor($price * $percent / 100);
 }
 
+/* 21.1) مدیریت پنل Rebecca در ربات
+ *
+ * نقش‌ها روی پنل ربکا ساخته می‌شوند (نه موقع ساخت محصول) و هنگام ساخت محصول
+ * فقط انتخاب می‌شوند. هر نقش = نام + دسترسی‌ها + سرویس‌های مجاز + سقف سرعت/IP.
+ * همهٔ کلیدهای خاموش/روشن در یک پیام و با دکمه‌های شیشه‌ای انجام می‌شود.
+ */
+
+function rb_panel( int $panelId): ?array
+{
+    $row = DB::one('SELECT * FROM pg_panels WHERE id=?', [$panelId]);
+    return $row === null ? null : $row;
+}
+
+function rb_perm_label(string $code): string
+{
+    $map = rb_permission_catalog();
+    return $map[$code][0] ?? $code;
+}
+
+/* ------------------------------------------------------------------ screens */
+
+/** نمایش صفحه‌های نقش با حفظ دکمهٔ «بازگشت»ِ خودِ صفحه. */
+function rb_show(int|string $chat, ?int $messageId, string $text, array $rows): void
+{
+    $GLOBALS['kb_keep_back'] = true;
+    try {
+        Tg::show($chat, $messageId, $text, $rows);
+    } finally {
+        $GLOBALS['kb_keep_back'] = false;
+    }
+}
+
+
+
+function screen_rb_panel(int|string $chat, ?int $messageId, int $panelId): void
+{
+    $panel = rb_panel($panelId);
+    if ($panel === null) {
+        Tg::show($chat, $messageId, 'پنل پیدا نشد.', [[btn('« پنل‌ها', 'ad:panel', null, 'danger')]]);
+        return;
+    }
+    $GLOBALS['wallet_status_timeout'] = 8;
+    try {
+        screen_rb_panel_body($panel, $chat, $messageId);
+    } finally {
+        unset($GLOBALS['wallet_status_timeout']);
+    }
+}
+
+function screen_rb_panel_body(array $panel, int|string $chat, ?int $messageId): void
+{
+    $panelId = (int) $panel['id'];
+    [$okTest, $note] = panel_test($panel);
+    $roles = rb_roles_all($panelId);
+    $services = rb_panel_services($panel);
+    $text = '🟣 <b>' . e((string) $panel['name']) . "</b>\n\n"
+        . '🌐 آدرس: <code>' . e((string) $panel['url']) . "</code>\n"
+        . '🔑 کلید API: ' . (trim((string) ($panel['api_key'] ?? '')) !== ''
+            ? '<code>' . e(mb_substr((string) $panel['api_key'], 0, 12)) . '…</code>' : '<i>ثبت نشده</i>') . "\n"
+        . '🔗 مسیر ورود مشتری: <code>' . e(panel_dashboard_path_normalize((string) ($panel['dashboard_path'] ?? '/dashboard/')) ?? '/dashboard/') . "</code>\n"
+        . '🧪 وضعیت: ' . ($okTest ? '✅ ' : '❌ ') . e(mb_substr(str_replace("\n", ' · ', $note), 0, 120)) . "\n"
+        . '🎭 نقش‌های تعریف‌شده: <b>' . fa_digits(count($roles)) . "</b>\n"
+        . '🧩 سرویس‌های پنل: <b>' . fa_digits(count($services)) . "</b>\n\n"
+        . '<i>ربکا نقشِ API ندارد؛ نقش‌ها همان‌جا که هستی ساخته می‌شوند و موقع ساخت محصول انتخاب می‌شوند.</i>';
+    $buttons = [[btn('🎭 نقش‌های این پنل', 'ad:rb:roles:' . $panelId, null, 'success')],
+                [btn('🧪 تست اتصال', 'ad:rb:test:' . $panelId),
+                 btn('🔄 خواندن سرویس‌ها', 'ad:rb:svc:' . $panelId)],
+                [btn('🔑 تغییر کلید API', 'ad:rb:creds:' . $panelId),
+                 btn('🔗 مسیر ورود', 'ad:rb:path:' . $panelId)],
+                [btn('« پنل‌ها', 'ad:panel', null, 'danger')]];
+    rb_show($chat, $messageId, $text, $buttons);
+}
+function screen_rb_roles(int|string $chat, ?int $messageId, int $panelId): void
+{
+    $panel = rb_panel($panelId);
+    if ($panel === null) {
+        Tg::show($chat, $messageId, 'پنل پیدا نشد.', [[btn('« پنل‌ها', 'ad:panel', null, 'danger')]]);
+        return;
+    }
+    $roles = rb_roles_all($panelId);
+    $text = '🎭 <b>نقش‌های من</b> — ' . e((string) $panel['name']) . "\n"
+        . SEP . "\n";
+    if (!$roles) {
+        $text .= "هنوز نقشی اضافه نکرده‌ای.\n"
+            . '<i>«➕ افزودن نقش» را بزن.</i>';
+    } else {
+        foreach ($roles as $role) {
+            $perms = count(rb_role_permission_keys($role));
+            $services = count(rb_role_service_ids($role));
+            $text .= '#' . fa_digits((int) $role['id']) . ' ' . rb_role_title($role) . "\n"
+                . '   🔑 ' . fa_digits($perms) . ' / ' . fa_digits(count(rb_permission_catalog()))
+                . ' دسترسی · 🧩 ' . ($services > 0 ? fa_digits($services) : 'همه')
+                . ' سرویس · ⚡ ' . ((int) $role['speed_limit'] > 0
+                    ? fa_digits((int) $role['speed_limit']) . ' مگ' : 'نامحدود')
+                . ' · 📱 ' . ((int) $role['ip_limit'] > 0
+                    ? fa_digits((int) $role['ip_limit']) . ' دستگاه' : 'نامحدود') . "\n";
+        }
+    }
+    $buttons = [];
+    foreach ($roles as $role) {
+        $buttons[] = [btn('🎭 ' . rb_clip((string) $role['name'], 30),
+            'ad:rb:role:' . $panelId . ':' . $role['id'])];
+    }
+    $need = rb_roles_need_align($panelId);
+    if ($need !== []) {
+        $buttons[] = [btn('♻️ همسان‌سازی ' . fa_digits(count($need)) . ' نقش با نقش اصلی پنل',
+            'ad:rb:alignask:' . $panelId, null, 'primary')];
+    }
+    $buttons[] = [btn('➕ افزودن نقش', 'ad:rb:roleadd:' . $panelId, null, 'success')];
+    $buttons[] = [btn('بازگشت به پنل', 'ad:rb:' . $panelId, null, 'danger')];
+    rb_show($chat, $messageId, $text, $buttons);
+}
+
+/** «افزودن نقش» — سه نقش آمادهٔ ربکا + نقش سفارشی. */
+function screen_rb_role_new(int|string $chat, ?int $messageId, int $panelId): void
+{
+    $text = '➕ <b>افزودن نقش</b>' . "\n" . SEP . "\n"
+        . 'ربکا سه نقش آماده دارد. روی هرکدام بزنی، همان لحظه با دسترسی‌های '
+        . "پیش‌فرض خودِ ربکا اضافه می‌شود.\n\n";
+    foreach (rb_base_presets() as $base => $meta) {
+        $text .= $meta['emoji'] . ' <b>' . $meta['label'] . '</b> — ' . $meta['note']
+            . ' <i>(' . fa_digits(count($meta['keys'])) . ' دسترسی)</i>' . "\n";
+    }
+    $text .= "\n🛠 <b>نقش سفارشی</b> — از یکی از این سه شروع می‌کنی و همهٔ "
+        . 'تنظیم‌هایش را خودت می‌چینی.';
+    $buttons = [
+        [btn('👤 معمولی', 'ad:rb:radd:' . $panelId . ':standard', null, 'success'),
+         btn('🛡 سودو', 'ad:rb:radd:' . $panelId . ':sudo', null, 'success')],
+        [btn('👑 دسترسی کامل', 'ad:rb:radd:' . $panelId . ':full_access', null, 'success')],
+        [btn('🛠 نقش سفارشی', 'ad:rb:rcustom:' . $panelId)],
+        [btn('بازگشت به نقش‌ها', 'ad:rb:roles:' . $panelId, null, 'danger')],
+    ];
+    rb_show($chat, $messageId, $text, $buttons);
+}
+
+/** انتخاب نقش پایه برای «نقش سفارشی». */
+function screen_rb_role_custom(int|string $chat, ?int $messageId, int $panelId, int $roleId = 0): void
+{
+    $text = '🛠 <b>نقش سفارشی</b>' . "\n" . SEP . "\n"
+        . 'چه نقشی را می‌خواهی سفارشی‌سازی کنی؟' . "\n";
+    foreach (rb_base_presets() as $base => $meta) {
+        $text .= $meta['emoji'] . ' <b>' . $meta['label'] . '</b> — ' . $meta['note']
+            . ' <i>(' . fa_digits(count($meta['keys'])) . ' دسترسی)</i>' . "\n";
+    }
+    $text .= "\n" . '<i>همان نقش با دسترسی‌های پیش‌فرضش اضافه می‌شود و بعد همهٔ '
+        . 'تنظیم‌هایش در یک پیام برایت باز می‌شود.</i>';
+    $rows = [];
+    foreach (rb_base_presets() as $base => $meta) {
+        $rows[] = [btn($meta['emoji'] . ' ' . $meta['label'],
+            'ad:rb:rcadd:' . $panelId . ':' . $base)];
+    }
+    $rows[] = [btn('بازگشت به افزودن نقش', 'ad:rb:roleadd:' . $panelId, null, 'danger')];
+    rb_show($chat, $messageId, $text, $rows);
+}
+
+/** ساخت نقش از یک نقش پایه (بدون پرسیدن نام). */
+function rb_role_create_from_base(int $panelId, string $base, string $name = '',
+                                  string $kind = 'preset', int $speed = 0, int $ip = 0,
+                                  array $services = []): int
+{
+    $meta = rb_base_presets()[$base] ?? rb_base_presets()['standard'];
+    $roleName = trim($name);
+    if ($roleName === '' && $kind === 'preset') {
+        $roleName = rb_preset_next_name($panelId, (string) $meta['label']);
+    }
+    $services = array_values(array_unique(array_map('intval', $services)));
+    return (int) DB::exec('INSERT INTO rb_roles(panel_id, name, role, permissions, services, '
+        . 'users_limit, speed_limit, ip_limit, note, active, created_at) VALUES(?,?,?,?,?,?,?,?,?,1,?)',
+        [$panelId, mb_substr($roleName, 0, 60), $base,
+         json_encode(rb_role_template_keys($panelId, $base), JSON_UNESCAPED_UNICODE),
+         json_encode($services), 0, max(0, $speed), max(0, $ip), $kind, now_ts()]);
+}
+
+/** نقش‌هایی که از نقش آماده ساخته شده‌اند ولی ماتریسشان با پنل یکی نیست. */
+function rb_roles_need_align(int $panelId): array
+{
+    /* اگر از آخرین همسان‌سازی، قالب پنل تازه‌تر نشده باشد مزاحم نشو؛
+       وگرنه هر ویرایش دستیِ کاربر دوباره «همسان‌سازی» را جلو می‌آورد. */
+    $aligned = (int) set_int('rb_aligned_' . $panelId, 0);
+    $stamp = (int) set_int('rb_tpl_stamp_' . $panelId, 0);
+    if ($aligned > 0 && $aligned >= $stamp) {
+        return [];
+    }
+    $out = [];
+    foreach (rb_roles_all($panelId) as $role) {
+        if (!rb_role_is_preset($role)) {
+            continue;
+        }
+        $want = rb_role_template_keys($panelId, (string) ($role['role'] ?? 'standard'));
+        $have = rb_role_permission_keys($role);
+        $a = array_values(array_unique($want));
+        $b = array_values(array_unique($have));
+        sort($a);
+        sort($b);
+        if ($a !== $b) {
+            $out[(int) $role['id']] = $role;
+        }
+    }
+    return $out;
+}
+
+/** یکسان‌سازی ماتریس نقش‌های آماده با نقش اصلی همان پنل. */
+function rb_roles_align(int $panelId): int
+{
+    $done = 0;
+    foreach (rb_roles_need_align($panelId) as $role) {
+        $keys = rb_role_template_keys($panelId, (string) ($role['role'] ?? 'standard'));
+        DB::exec('UPDATE rb_roles SET permissions=? WHERE id=?',
+            [json_encode($keys, JSON_UNESCAPED_UNICODE), (int) $role['id']]);
+        $done++;
+    }
+    set_put('rb_aligned_' . $panelId, (string) now_ts());
+    return $done;
+}
+
+/** نام بعدی یک نقش آماده: «معمولی»، «معمولی ۲»، «معمولی ۳» … (همان نقش چند بار مجاز است) */
+function rb_preset_next_name(int $panelId, string $label): string
+{
+    $used = 0;
+    foreach (DB::all('SELECT name FROM rb_roles WHERE panel_id=?', [$panelId]) as $row) {
+        $name = trim((string) ($row['name'] ?? ''));
+        if ($name === $label || str_starts_with($name, $label . ' ')) {
+            $used++;
+        }
+    }
+    return $used === 0 ? $label : $label . ' ' . fa_digits($used + 1);
+}
+
+/* --------------------------------- نقش آماده با سه پرسش (IP / سرعت / سرویس) */
+
+function rb_preset_state(int $uid, int $panelId, string $base): array
+{
+    $state = State::get($uid);
+    if (($state['state'] ?? '') !== 'rb_preset') {
+        return ['panel_id' => $panelId, 'base' => $base, 'ip' => 0, 'speed' => 0, 'services' => []];
+    }
+    $d = (array) $state['data'];
+    if ((int) ($d['panel_id'] ?? 0) !== $panelId || (string) ($d['base'] ?? '') !== $base) {
+        return ['panel_id' => $panelId, 'base' => $base, 'ip' => 0, 'speed' => 0, 'services' => []];
+    }
+    return $d + ['ip' => 0, 'speed' => 0, 'services' => []];
+}
+
+function rb_preset_save_state(int $uid, array $d): void
+{
+    State::set($uid, 'rb_preset', $d);
+}
+
+function rb_preset_view(int $panelId, string $base, array $d): array
+{
+    $panel = rb_panel($panelId);
+    $meta = rb_base_presets()[$base] ?? rb_base_presets()['standard'];
+    $ip = max(0, (int) ($d['ip'] ?? 0));
+    $speed = max(0, (int) ($d['speed'] ?? 0));
+    $services = array_values(array_filter(array_map('intval', (array) ($d['services'] ?? []))));
+    $name = rb_preset_next_name($panelId, (string) $meta['label']);
+    /* ماتریس دسترسی از خودِ پنل خوانده می‌شود (کش ۱۲ ساعته) */
+    $keys = rb_role_template_keys($panelId, (string) $base);
+    $text = $meta['emoji'] . ' <b>افزودن نقش ' . e((string) $meta['label']) . '</b>' . "\n" . SEP . "\n"
+        . '🔑 دسترسی‌ها: <b>' . fa_digits(count($keys)) . '</b> از '
+        . fa_digits(count(rb_permission_catalog())) . "\n"
+        . '<i>همان ماتریسی که نقش «' . e((string) $meta['label'])
+        . '» در خودِ پنل دارد — مستقیم از پنل خوانده شد.</i>' . "\n" . SEP . "\n"
+        . '⚡ سقف سرعت هر کاربر: <b>' . ($speed > 0 ? fa_digits($speed) . ' مگابیت' : 'نامحدود') . "</b>\n"
+        . '📱 محدودیت IP: <b>' . ($ip > 0 ? fa_digits($ip) . ' دستگاه' : 'نامحدود') . "</b>\n"
+        . '🧩 سرویس‌ها: <b>' . ($services === [] ? 'همه' : fa_digits(count($services)) . ' انتخاب‌شده') . "</b>\n"
+        . '🏷 نام این نقش: <b>' . e($name) . "</b>\n" . SEP . "\n"
+        . '<i>همین نقش آماده را می‌توانی چند بار بسازی؛ هر بار با سرعت/IP/سرویسِ خودش '
+        . 'و نامش خودکار «' . e((string) $meta['label']) . ' ۲» می‌شود.</i>';
+    $rows = [
+        [rb_btn_state('⚡ سقف سرعت' . ($speed > 0 ? ' · ' . fa_digits($speed) . ' مگ' : ' · نامحدود'),
+            'ad:rb:pr:' . $panelId . ':' . $base . ':speed', $speed > 0)],
+        [rb_btn_state('📱 محدودیت IP' . ($ip > 0 ? ' · ' . fa_digits($ip) . ' دستگاه' : ' · نامحدود'),
+            'ad:rb:pr:' . $panelId . ':' . $base . ':ip', $ip > 0)],
+        [btn('🧩 انتخاب سرویس‌ها'
+            . ($services === [] ? ' · همه' : ' · ' . fa_digits(count($services))),
+            'ad:rb:pr:' . $panelId . ':' . $base . ':svpg', null,
+            $services === [] ? 'primary' : 'success')],
+        [btn('🔁 خواندن دوبارهٔ دسترسی‌ها از پنل',
+            'ad:rb:pr:' . $panelId . ':' . $base . ':tpl', null, 'primary')],
+        [btn('💾 ساخت نقش', 'ad:rb:pr:' . $panelId . ':' . $base . ':save', null, 'success')],
+        [btn('بازگشت به افزودن نقش', 'ad:rb:roleadd:' . $panelId, null, 'danger')],
+    ];
+    return ['text' => $text, 'buttons' => $rows];
+}
+
+function screen_rb_preset(int|string $chat, ?int $messageId, int $panelId, string $base): void
+{
+    $uid = (int) (is_numeric($chat) ? $chat : 0);
+    $d = rb_preset_state($uid, $panelId, $base);
+    $view = rb_preset_view($panelId, $base, $d);
+    rb_show($chat, $messageId, $view['text'], $view['buttons']);
+}
+
+/** صفحهٔ انتخاب سرویس‌های نقش آماده (چند انتخابی، خالی = همه) */
+function rb_preset_services_view(int $panelId, string $base, array $d): array
+{
+    $panel = rb_panel($panelId);
+    $meta = rb_base_presets()[$base] ?? rb_base_presets()['standard'];
+    $services = array_values(array_filter(array_map('intval', (array) ($d['services'] ?? []))));
+    $all = $panel !== null ? rb_panel_services($panel) : [];
+    $text = '🧩 <b>سرویس‌های نقش ' . e((string) $meta['label']) . '</b>' . "\n" . SEP . "\n"
+        . 'این نقش اجازهٔ ساخت و فروش کدام سرویس‌های پنل را دارد.' . "\n"
+        . '🔑 انتخاب‌شده: <b>' . fa_digits(count($services)) . '</b> از ' . fa_digits(count($all)) . "\n"
+        . '<i>✅ = مجاز · ❌ = خارج از دسترس. اگر هیچ‌کدام سبز نباشد، همهٔ سرویس‌ها مجازند.</i>';
+    $rows = [];
+    foreach ($all as $svc) {
+        $on = in_array((int) $svc['id'], $services, true);
+        $rows[] = [rb_btn_state(($on ? '✅ ' : '❌ ') . rb_clip(rb_service_label($svc), 28),
+            'ad:rb:pr:' . $panelId . ':' . $base . ':sv:' . (int) $svc['id'], $on, 'danger')];
+    }
+    if ($all === []) {
+        $rows[] = [btn('🔁 خواندن سرویس‌ها از پنل', 'ad:rb:svc:' . $panelId)];
+    }
+    $rows[] = [btn('💾 ساخت نقش', 'ad:rb:pr:' . $panelId . ':' . $base . ':save', null, 'success')];
+    $rows[] = [btn('بازگشت به تنظیمات نقش', 'ad:rb:pr:' . $panelId . ':' . $base . ':form', null, 'danger')];
+    return ['text' => $text, 'buttons' => $rows];
+}
+
+function screen_rb_preset_services(int|string $chat, ?int $messageId, int $panelId, string $base): void
+{
+    $uid = (int) (is_numeric($chat) ? $chat : 0);
+    $d = rb_preset_state($uid, $panelId, $base);
+    $view = rb_preset_services_view($panelId, $base, $d);
+    rb_show($chat, $messageId, $view['text'], $view['buttons']);
+}
+
+/** نقشِ آمادهٔ ربکا (بدون دست‌کاری) یا سفارشی؟ */
+function rb_role_is_preset(array $role): bool
+{
+    return (string) ($role['note'] ?? '') === 'preset';
+}
+
+/** عنوان یک نقش: «🛡 سودو — نام کاربر» */
+function rb_role_title(array $role): string
+{
+    $name = trim((string) ($role['name'] ?? ''));
+    $base = rb_base_label((string) ($role['role'] ?? 'standard'));
+    if (rb_role_is_preset($role)) {
+        /* نقش آمادهٔ ربکا: فقط نام خودِ نقش پایه */
+        return $base;
+    }
+    return $name !== '' ? $base . ' — <b>' . e($name) . '</b>'
+        : $base . ' — <i>نام تنظیم نشده</i>';
+}
+
+/** دکمهٔ خام با رنگ ثابت — برای کلیدهای وضعیت‌دار (سبز=روشن، آبی=خاموش). */
+function rb_btn_state(string $text, string $data, bool $on, string $offStyle = 'primary'): array
+{
+    return ['text' => $text, 'callback_data' => $data, 'style' => $on ? 'success' : $offStyle];
+}
+
+/** نقشِ خالی برای پیش‌نویسِ نقش تازه. */
+function rb_role_blank(int $panelId): array
+{
+    return ['id' => 0, 'panel_id' => $panelId, 'name' => '', 'role' => 'standard',
+        'permissions' => json_encode(rb_preset_keys('standard')), 'services' => '[]',
+        'speed_limit' => 0, 'ip_limit' => 0];
+}
+
+/** شناسهٔ نقشِ پیش‌نویس جاری (۰ = نقش تازه و ذخیره‌نشده). */
+function rb_role_draft_id(int $uid, int $panelId): int
+{
+    $state = State::get($uid);
+    if (($state['state'] ?? '') !== 'rb_role_draft') {
+        return 0;
+    }
+    if ((int) ($state['data']['panel_id'] ?? 0) !== $panelId) {
+        return 0;
+    }
+    return (int) ($state['data']['role_id'] ?? 0);
+}
+
+/** برچسب کوتاه سرویس — اسم میزبان‌ها و توضیح‌های بلند پنل نمایش داده نمی‌شود. */
+function rb_service_label(array $svc): string
+{
+    $name = trim((string) ($svc['name'] ?? ''));
+    $name = preg_split('/\s*[|·–—]\s*/u', $name)[0] ?? $name;
+    $name = trim(preg_replace('/\s*\(.*?\)\s*/u', ' ', $name) ?? $name);
+    if ($name === '') {
+        $name = 'سرویس ' . fa_digits((int) ($svc['id'] ?? 0));
+    }
+    return mb_substr($name, 0, 20);
+}
+
+/** ورودی عددی کاربر: خالی/«-»/۰ = نامحدود (۰). */
+function rb_limit_input(string $raw, int $max): int
+{
+    $map = ['۰' => '0', '۱' => '1', '۲' => '2', '۳' => '3', '۴' => '4',
+            '۵' => '5', '۶' => '6', '۷' => '7', '۸' => '8', '۹' => '9'];
+    $raw = strtr(trim($raw), $map);
+    $raw = str_replace([',', '،', ' '], '', $raw);
+    if ($raw === '' || $raw === '-' || $raw === '0') {
+        return 0;
+    }
+    if (!preg_match('/^\d+$/', $raw)) {
+        return -1;
+    }
+    return max(0, min($max, (int) $raw));
+}
+
+/** پرسشِ سقف سرعت/IP برای ساخت محصول — یک پیام، یک عدد. */
+function rb_limit_ask_steps(string $field): array
+{
+    $isSpeed = $field === 'speed';
+    $step = step_def('value',
+        ($isSpeed ? "سقف سرعت هر کاربر را به <b>مگابیت</b> بفرست.\n"
+            : "محدودیت IP هر کاربر را به <b>تعداد دستگاه</b> بفرست.\n")
+        . '<i>خالی بفرستی یا ۰ بنویسی یعنی نامحدود.</i>',
+        'text', '', $isSpeed ? '⚡ سقف سرعت هر کاربر' : '📱 محدودیت IP');
+    $step['allow_empty'] = true;
+    return [$step];
+}
+
+/* --------------------------------------------------- ویرایشگر نقش (یک پیام) */
+
+/** محدودیت‌های عددیِ ذخیره‌شده در نقش (خالی = نامحدود). */
+function rb_role_limits(array $role): array
+{
+    $raw = $role['limits'] ?? [];
+    if (is_array($raw)) {
+        return $raw;              /* پیش‌نویس */
+    }
+    $decoded = json_decode((string) $raw, true);
+    return is_array($decoded) ? $decoded : [];
+}
+
+/**
+ * صفحهٔ اصلی ویرایشگر: مشخصات + فهرست بخش‌ها + تنظیم‌های سرعت/IP/نام + ذخیره.
+ * @return array{text:string,buttons:array}
+ */
+function rb_role_editor_view(int $uid, int $panelId, int $roleId, string $group = ''): array
+{
+    $panel = rb_panel($panelId);
+    if ($panel === null) {
+        return ['text' => 'پنل پیدا نشد.',
+            'buttons' => [[btn('« پنل‌ها', 'ad:panel', null, 'danger')]]];
+    }
+    [, $role] = rb_role_draft($uid, $panelId, max(0, $roleId));
+    if ($roleId <= 0 && rb_role_draft_id($uid, $panelId) > 0) {
+        $roleId = rb_role_draft_id($uid, $panelId);
+    }
+    $name = (string) ($role['name'] ?? '');
+    $base = (string) ($role['role'] ?? 'standard');
+    $perms = rb_role_permission_keys($role);
+    $services = rb_role_service_ids($role);
+    $speed = (int) ($role['speed_limit'] ?? 0);
+    $ip = (int) ($role['ip_limit'] ?? 0);
+    $total = count(rb_permission_catalog());
+
+    $text = '🎭 ' . ($name !== '' ? rb_base_label($base) . ' — <b>' . e($name) . '</b>'
+            : rb_base_label($base) . ' — <i>نام تنظیم نشده</i>') . "\n"
+        . ($name === '' ? '⚠️ <i>اول نام نقش را تنظیم کن؛ بدون نام ذخیره نمی‌شود.</i>' . "\n" : '')
+        . SEP . "\n"
+        . '⚡ سقف سرعت: <b>' . ($speed > 0 ? fa_digits($speed) . ' مگابیت' : 'نامحدود') . "</b>\n"
+        . '📱 محدودیت IP: <b>' . ($ip > 0 ? fa_digits($ip) . ' دستگاه' : 'نامحدود') . "</b>\n"
+        . '🧩 سرویس: <b>' . ($services === [] ? 'همه' : fa_digits(count($services)) . ' انتخاب‌شده') . "</b>\n"
+        . '🔑 دسترسی‌ها: <b>' . fa_digits(count($perms)) . '</b> از '
+        . fa_digits(count(rb_role_filter_keys($base, array_keys(rb_permission_catalog())))) . "\n"
+        . SEP . "\n"
+        . '<b>بخش‌ها</b> — هر بخش را باز کن و کلیدهایش را تنظیم کن.\n'
+        . '<i>تغییر هر بخش همان‌جا در پیش‌نویس می‌ماند؛ با «بازگشت به تنظیمات نقش» '
+        . 'دقیقاً به همین صفحه برمی‌گردی و بقیهٔ بخش‌ها را هم تنظیم می‌کنی. '
+        . 'ذخیرهٔ نهایی فقط با کلید سبز پایین است.</i>';
+
+    $buttons = [];
+    $buttons[] = [rb_btn_state('✏️ تنظیم نام نقش'
+        . ($name !== '' ? ' · ' . mb_substr($name, 0, 16) : ' · خالی'),
+        'ad:rb:ask:' . $panelId . ':' . $roleId . ':name', $name !== '')];
+    /* یک ردیف برای هر بخشی که «این نقش» اجازهٔ داشتنش را دارد */
+    $allowed = rb_role_allowed_groups($base);
+    foreach (rb_permission_groups() as $gkey => $gmeta) {
+        if (!in_array($gkey, $allowed, true)) {
+            continue;
+        }
+        $keys = rb_role_section_keys($base, $gkey);
+        if ($keys === []) {
+            continue;
+        }
+        $on = count(array_intersect($keys, $perms));
+        $style = $on === 0 ? 'danger' : ($on === count($keys) ? 'success' : 'primary');
+        $buttons[] = [['text' => $gmeta[0] . ' · ' . fa_digits($on) . '/' . fa_digits(count($keys)),
+            'callback_data' => 'ad:rb:pg:' . $panelId . ':' . $roleId . ':' . $gkey,
+            'style' => $style]];
+    }
+    /* محدودیت‌های عددی ادمین */
+    $limits = rb_role_limits($role);
+    $setLimits = 0;
+    foreach (array_keys(rb_admin_limit_catalog()) as $key) {
+        if (($limits[$key] ?? 0) > 0) {
+            $setLimits++;
+        }
+    }
+    if (in_array($base, ['sudo', 'full_access'], true)) {
+        $buttons[] = [['text' => '📏 محدودیت‌های ادمین · ' . fa_digits($setLimits) . '/'
+            . fa_digits(count(rb_admin_limit_catalog())),
+            'callback_data' => 'ad:rb:ln:' . $panelId . ':' . $roleId,
+            'style' => $setLimits === 0 ? 'primary' : 'success']];
+    }
+    $buttons[] = [['text' => '🧩 سرویس‌های پنل'
+        . ($services === [] ? ' · همه' : ' · ' . fa_digits(count($services))
+            . ' از ' . fa_digits(max(count($services), count(rb_panel_services($panel))))),
+        'callback_data' => 'ad:rb:srv:' . $panelId . ':' . $roleId,
+        'style' => $services === [] ? 'primary' : 'success']];
+    $buttons[] = [['text' => '⚡ تنظیم سقف سرعت هر کاربر'
+        . ($speed > 0 ? ' · ' . fa_digits($speed) . ' مگ' : ' · نامحدود'),
+        'callback_data' => 'ad:rb:ask:' . $panelId . ':' . $roleId . ':speed',
+        'style' => 'primary']];
+    $buttons[] = [['text' => '📱 تنظیم محدودیت IP'
+        . ($ip > 0 ? ' · ' . fa_digits($ip) . ' دستگاه' : ' · نامحدود'),
+        'callback_data' => 'ad:rb:ask:' . $panelId . ':' . $roleId . ':ip',
+        'style' => 'primary']];
+    $buttons[] = [['text' => '💾 ذخیرهٔ نقش',
+        'callback_data' => 'ad:rb:save:' . $panelId . ':' . $roleId, 'style' => 'success']];
+    if ($roleId > 0) {
+        $buttons[] = [btn('🗑 حذف نقش', 'ad:rb:delask:' . $panelId . ':' . $roleId, null, 'danger')];
+    }
+    $buttons[] = [btn('بازگشت به نقش‌ها', 'ad:rb:roles:' . $panelId, null, 'danger')];
+    return ['text' => $text, 'buttons' => $buttons];
+}
+
+/** صفحهٔ یک بخش: همهٔ کلیدهای همان بخش، هر کدام با وضعیت خودش + بازگشت. */
+function rb_role_section_view(int $uid, int $panelId, int $roleId, string $group): array
+{
+    $panel = rb_panel($panelId);
+    $groups = rb_permission_groups();
+    if ($panel === null || !isset($groups[$group])) {
+        return rb_role_editor_view($uid, $panelId, $roleId);
+    }
+    [, $role] = rb_role_draft($uid, $panelId, max(0, $roleId));
+    if ($roleId <= 0 && rb_role_draft_id($uid, $panelId) > 0) {
+        $roleId = rb_role_draft_id($uid, $panelId);
+    }
+    $name = (string) ($role['name'] ?? '');
+    $base = (string) ($role['role'] ?? 'standard');
+    $perms = rb_role_permission_keys($role);
+    $keys = rb_role_section_keys($base, $group);
+    if ($keys === []) {
+        return rb_role_editor_view($uid, $panelId, $roleId);
+    }
+    $on = count(array_intersect($keys, $perms));
+    $intro = [
+        'users' => 'کارهایی که این ادمین روی کاربران می‌تواند انجام دهد.',
+        'admin_management' => 'ساخت و مدیریت ادمین‌های دیگر پنل.',
+        'sections' => 'بخش‌هایی از داشبورد ربکا که برایش باز است.',
+        'self_permissions' => 'دسترسی‌های شخصی خودش (حساب، رمز، کلید API، ۲FA).',
+        'sudo' => 'دسترسی‌های سطح سودو: نودها، هسته، تنظیمات، بکپ و نگهداری.',
+    ][$group] ?? '';
+
+    $text = $groups[$group][0] . ' — ' . ($name !== '' ? '<b>' . e($name) . '</b>'
+            : rb_base_label($base) . ' — <i>نام تنظیم نشده</i>') . "\n"
+        . SEP . "\n" . $intro . "\n"
+        . '🔑 روشن: <b>' . fa_digits($on) . '</b> از ' . fa_digits(count($keys))
+        . ' — سبز = روشن، قرمز = خاموش' . "\n" . SEP;
+    $buttons = [];
+    $row = [];
+    foreach ($keys as $code) {
+        $isOn = in_array($code, $perms, true);
+        $row[] = rb_btn_state(($isOn ? '✅ ' : '❌ ') . rb_perm_short($code),
+            'ad:rb:t:' . $panelId . ':' . $roleId . ':' . $code . ':' . $group, $isOn,
+            'danger');
+        if (count($row) === 2) {
+            $buttons[] = $row;
+            $row = [];
+        }
+    }
+    if ($row !== []) {
+        $buttons[] = $row;
+    }
+    $buttons[] = [btn('بازگشت به تنظیمات نقش', 'ad:rb:pg:' . $panelId . ':' . $roleId . ':back',
+        null, 'danger')];
+    return ['text' => $text, 'buttons' => $buttons];
+}
+
+/** صفحهٔ محدودیت‌های عددی ادمین. */
+function rb_role_limits_view(int $uid, int $panelId, int $roleId): array
+{
+    [, $role] = rb_role_draft($uid, $panelId, max(0, $roleId));
+    if ($roleId <= 0 && rb_role_draft_id($uid, $panelId) > 0) {
+        $roleId = rb_role_draft_id($uid, $panelId);
+    }
+    $name = (string) ($role['name'] ?? '');
+    $limits = rb_role_limits($role);
+    $text = '📏 <b>محدودیت‌های ادمین</b> — ' . ($name !== '' ? '<b>' . e($name) . '</b>'
+            : rb_base_label((string) ($role['role'] ?? 'standard'))) . "\n" . SEP . "\n"
+        . '<i>سقف‌هایی که این ادمین می‌تواند به کاربرانش بدهد. خالی = بدون سقف.</i>';
+    $buttons = [];
+    foreach (rb_admin_limit_catalog() as $key => $meta) {
+        $val = (int) ($limits[$key] ?? 0);
+        $buttons[] = [['text' => '⚙️ ' . $meta[0] . ' · '
+            . ($val > 0 ? fa_digits($val) . ' ' . $meta[1] : 'نامحدود'),
+            'callback_data' => 'ad:rb:ask:' . $panelId . ':' . $roleId . ':lim:' . $key,
+            'style' => 'primary']];
+    }
+    $buttons[] = [btn('بازگشت به تنظیمات نقش', 'ad:rb:pg:' . $panelId . ':' . $roleId . ':back',
+        null, 'danger')];
+    return ['text' => $text, 'buttons' => $buttons];
+}
+
+/** ویرایشگر نقش (صفحهٔ اصلی یا یکی از بخش‌ها). */
+/** برچسب‌ها برای داخل دکمه کوتاه می‌شوند تا از حاشیهٔ دکمه بیرون نزنند. */
+function rb_clip(string $text, int $max = 26): string
+{
+    $text = trim(preg_replace('/\s+/u', ' ', $text) ?? '');
+    return mb_strlen($text) > $max ? rtrim(mb_substr($text, 0, $max - 1)) . '…' : $text;
+}
+
+/** «🧩 سرویس‌های پنل» — سرویس‌هایی که این نقش اجازهٔ فروششان را دارد. */
+function rb_role_services_view(int $uid, int $panelId, int $roleId): array
+{
+    $panel = rb_panel($panelId);
+    if ($panel === null) {
+        return ['text' => 'پنل پیدا نشد.',
+            'buttons' => [[btn('« پنل‌ها', 'ad:panel', null, 'danger')]]];
+    }
+    [, $role] = rb_role_draft($uid, $panelId, max(0, $roleId));
+    if ($roleId <= 0 && rb_role_draft_id($uid, $panelId) > 0) {
+        $roleId = rb_role_draft_id($uid, $panelId);
+    }
+    $name = (string) ($role['name'] ?? '');
+    $services = rb_role_service_ids($role);
+    $all = rb_panel_services($panel);
+
+    $text = '🧩 <b>سرویس‌های پنل</b>'
+        . ($name !== '' ? ' — <b>' . e($name) . '</b>' : '') . "\n" . SEP . "\n"
+        . 'این نقش اجازهٔ ساخت و فروش کدام سرویس‌های ربکا را دارد.' . "\n"
+        . '🔑 انتخاب‌شده: <b>' . fa_digits(count($services)) . '</b> از '
+        . fa_digits(count($all)) . "\n"
+        . '<i>✅ = این سرویس برای این نقش مجاز است · ❌ = خارج از دسترس این نقش.' . "\n"
+        . 'اگر هیچ سرویسی سبز نباشد، نقش به همهٔ سرویس‌ها دسترسی دارد.</i>' . "\n" . SEP;
+
+    $buttons = [];
+    foreach ($all as $svc) {
+        $svcOn = in_array((int) $svc['id'], $services, true);
+        $buttons[] = [rb_btn_state(($svcOn ? '✅ ' : '❌ ') . rb_clip(rb_service_label($svc), 28),
+            'ad:rb:sv:' . $panelId . ':' . $roleId . ':' . (int) $svc['id'] . ':srv',
+            $svcOn, 'danger')];
+    }
+    if ($all === []) {
+        $buttons[] = [btn('🔁 خواندن سرویس‌ها از پنل', 'ad:rb:svc:' . $panelId)];
+    }
+    $buttons[] = [btn('💾 ذخیرهٔ نقش', 'ad:rb:save:' . $panelId . ':' . $roleId, null, 'success')];
+    $buttons[] = [btn('بازگشت به تنظیمات نقش',
+        'ad:rb:pg:' . $panelId . ':' . $roleId . ':back', null, 'danger')];
+    return ['text' => $text, 'buttons' => $buttons];
+}
+
+function screen_rb_services(int|string $chat, ?int $messageId, int $panelId, int $roleId): void
+{
+    $view = rb_role_services_view((int) (is_numeric($chat) ? $chat : 0), $panelId, $roleId);
+    rb_show($chat, $messageId, $view['text'], $view['buttons']);
+}
+
+function screen_rb_role_editor(int|string $chat, ?int $messageId, int $panelId, int $roleId,
+                               string $group = ''): void
+{
+    $uid = (int) (is_numeric($chat) ? $chat : 0);
+    $view = $group === '' || $group === 'back'
+        ? rb_role_editor_view($uid, $panelId, $roleId)
+        : rb_role_section_view($uid, $panelId, $roleId, $group);
+    Tg::show($chat, $messageId, $view['text'], $view['buttons']);
+}
+
+/* ------------------------------------------- پرسشِ درجا (همان پیام ویرایش می‌شود) */
+
+/** شروع پرسش: پیام فعلی به «چه بفرست» تبدیل می‌شود. */
+function screen_rb_role_ask(int|string $chat, ?int $messageId, int $panelId, int $roleId,
+                            string $field, ?array $draftOverride = null): void
+{
+    $uid = (int) (is_numeric($chat) ? $chat : 0);
+    if ($draftOverride !== null && $draftOverride !== []) {
+        $role = $draftOverride;
+    } else {
+        $ask = rb_role_ask_state($uid);
+        if ($ask !== null && !empty($ask['draft'])) {
+            $role = (array) $ask['draft'];
+        } else {
+            [, $role] = rb_role_draft($uid, $panelId, max(0, $roleId));
+        }
+    }
+    if ($roleId <= 0 && rb_role_draft_id($uid, $panelId) > 0) {
+        $roleId = rb_role_draft_id($uid, $panelId);
+    }
+    $baseLabel = rb_base_label((string) ($role['role'] ?? 'standard'));
+    $limKey = str_starts_with($field, 'lim:') ? substr($field, 4) : '';
+    $limMeta = $limKey !== '' ? (rb_admin_limit_catalog()[$limKey] ?? null) : null;
+    $text = match (true) {
+        $limMeta !== null => '⚙️ <b>' . $limMeta[0] . '</b>\n\n'
+            . 'عدد را به <b>' . $limMeta[1] . '</b> بفرست.\n'
+            . '<i>خالی یا ۰ یعنی بدون سقف.</i>',
+        $field === 'name' => "✏️ <b>نام نقش</b>\n\n"
+            . 'اسمی که ادمین می‌بیند را بفرست — مثلاً <b>نامحدود دو کاربره تانل</b>.',
+        $field === 'speed' => "⚡ <b>سقف سرعت هر کاربر</b>\n\n"
+            . "عدد را به <b>مگابیت</b> بفرست — مثلاً ۲۰.\n"
+            . '<i>خالی یا ۰ یعنی نامحدود.</i>',
+        $field === 'ip' => "📱 <b>محدودیت IP هر کاربر</b>\n\n"
+            . "تعداد دستگاه را بفرست — مثلاً ۲.\n"
+            . '<i>خالی یا ۰ یعنی نامحدود.</i>',
+        default => 'این تنظیم شناخته نشد.',
+    };
+    $text .= "\n\n" . '🎭 نقش: ' . $baseLabel . ' — <b>'
+        . e((string) ($role['name'] ?? 'تازه')) . '</b>';
+    $buttons = [[btn('بازگشت به تنظیمات نقش', 'ad:rb:askback:' . $panelId . ':' . $roleId,
+        null, 'danger')]];
+    rb_show($chat, $messageId, $text, $buttons);
+    /* پیش‌نویس باید همراه پرسش برود، وگرنه با عوض‌شدن وضعیت پاک می‌شود. */
+    State::set($uid, 'rb_ask', ['panel_id' => $panelId, 'role_id' => $roleId,
+        'field' => $field, 'msg_id' => $messageId, 'draft' => $role]);
+}
+
+/** وضعیت پرسشِ درجای نقش. */
+function rb_role_ask_state(int $uid): ?array
+{
+    $state = State::get($uid);
+    return ($state['state'] ?? '') === 'rb_ask' ? (array) $state['data'] : null;
+}
+
+/** پیام کاربر در حالت پرسش: مقدار را می‌نشاند و همان پیام را برمی‌گرداند. */
+function rb_role_ask_apply(array $message): bool
+{
+    $uid = (int) ($message['from']['id'] ?? 0);
+    $d = rb_role_ask_state($uid);
+    if ($d === null) {
+        return false;
+    }
+    $raw = trim((string) ($message['text'] ?? ''));
+    $panelId = (int) ($d['panel_id'] ?? 0);
+    $roleId = (int) ($d['role_id'] ?? 0);
+    $field = (string) ($d['field'] ?? '');
+    $msgId = (int) ($d['msg_id'] ?? 0);
+    $role = (array) ($d['draft'] ?? []);
+    if ($role === []) {
+        [, $role] = rb_role_draft($uid, $panelId, max(0, $roleId));
+    }
+    $speed = (int) ($role['speed_limit'] ?? 0);
+    $ip = (int) ($role['ip_limit'] ?? 0);
+    $name = (string) ($role['name'] ?? '');
+    $ok = true;
+    $note = '';
+    $limits = rb_role_limits($role);
+    $limKey = str_starts_with($field, 'lim:') ? substr($field, 4) : '';
+    $limMeta = $limKey !== '' ? (rb_admin_limit_catalog()[$limKey] ?? null) : null;
+    if ($field === 'name') {
+        if ($raw === '' || in_array(mb_strtolower($raw), ['لغو', 'cancel'], true)) {
+            $ok = false;
+            $note = '❌ نام خالی بود.';
+        } else {
+            $name = mb_substr($raw, 0, 60);
+        }
+    } elseif ($limMeta !== null) {
+        $val = rb_limit_input($raw, (int) $limMeta[2]);
+        if ($val < 0) {
+            $ok = false;
+            $note = '❌ فقط عدد بفرست — یا خالی / ۰ برای بدون سقف.';
+        } else {
+            $limits[$limKey] = $val;
+        }
+    } elseif ($field === 'speed' || $field === 'ip') {
+        $val = rb_limit_input($raw, $field === 'speed' ? 10000 : 100);
+        if ($val < 0) {
+            $ok = false;
+            $note = '❌ فقط عدد بفرست — یا خالی / ۰ برای نامحدود.';
+        } elseif ($field === 'speed') {
+            $speed = $val;
+        } else {
+            $ip = $val;
+        }
+    }
+    if (!$ok) {
+        $role['speed_limit'] = $speed;
+        $role['ip_limit'] = $ip;
+        $role['name'] = $name;
+        screen_rb_role_ask($uid, $msgId ?: null, $panelId, $roleId, $field, $role);
+        Tg::send($uid, $note);
+        return true;
+    }
+    if ($roleId > 0) {
+        DB::exec('UPDATE rb_roles SET name=? WHERE id=?', [$name, $roleId]);
+    }
+    /* پیش‌نویس ذخیره می‌شود و وضعیت پاک نمی‌شود تا همان لحظه در متن دیده شود. */
+    rb_role_store_draft($uid, $panelId, rb_role_permission_keys($role),
+        rb_role_service_ids($role), $speed, $ip, $name, $roleId,
+        (string) ($role['role'] ?? ''), $limits);
+    if ($limMeta !== null) {
+        /* محدودیت‌های ادمین → برگشت به همان فهرست محدودیت‌ها */
+        $view = rb_role_limits_view($uid, $panelId, $roleId);
+        rb_show($uid, $msgId ?: null, $view['text'], $view['buttons']);
+        return true;
+    }
+    /* سرعت / IP / نام → برگشت دقیقاً به تنظیمات نقش (مرحلهٔ قبل) */
+    screen_rb_role_editor($uid, $msgId ?: null, $panelId, $roleId);
+    return true;
+}
+
+/* ------------------------------------------------------------------ routing */
+
+function rb_route(int|string $chat, ?int $messageId, array $parts): void
+{
+    $uid = (int) (is_numeric($chat) ? $chat : 0);
+    $op = (string) ($parts[2] ?? '');
+    if ($op === 'new') {
+        wiz_start($uid, 'rb_panel', [
+            step_def('name', 'یک نام برای پنل ربکا بفرست — مثلاً: <b>ربکا آلمان</b>', 'text', null,
+                '🟣 افزودن پنل ربکا · گام ۱ از ۴'),
+            step_def('url', 'آدرس پنل ربکا را بفرست — مثلاً:' . "\n"
+                . '<code>http://1.2.3.4:19006</code>', 'text', null, 'گام ۲ از ۴ · آدرس'),
+            step_def('api_key', "کلید API پنل ربکا را بفرست — با <code>rk_</code> شروع می‌شود.\n"
+                . '<i>از پنل: My Account → API Keys → ساخت کلید (Lifetime: forever)</i>',
+                'text', null, 'گام ۳ از ۴ · کلید API'),
+            step_def('dashboard_path', 'مسیر ورود مشتری بعد از لینک پنل چیست؟' . "\n"
+                . 'پیش‌فرض <code>/dashboard/</code> — اگر پنل تو مسیر دیگری دارد همان را بفرست؛ برای پیش‌فرض: <code>-</code>',
+                'text', '/dashboard/', 'گام ۴ از ۴ · مسیر ورود'),
+        ]);
+        return;
+    }
+    /* قالب دکمه‌ها ad:rb:{sub}:{panelId}:… است؛ دکمهٔ کارت هم ad:rb:{panelId}. */
+    if (ctype_digit($op)) {
+        $panelId = (int) $op;
+        $sub = (string) ($parts[3] ?? '');
+    } else {
+        $sub = $op;
+        $panelId = (int) ($parts[3] ?? 0);
+    }
+    if ($panelId <= 0) {
+        screen_pg_panels($chat, $messageId);
+        return;
+    }
+    switch ($sub) {
+        case '':
+            /* دکمهٔ خودِ پنل در «پنل‌های من» */
+            screen_rb_panel($chat, $messageId, $panelId);
+            return;
+        case 'roles':
+            screen_rb_roles($chat, $messageId, $panelId);
+            return;
+        case 'role': {
+            $onlyId = (int) ($parts[4] ?? 0);
+            $onlyRole = rb_role_get($onlyId);
+            if ($onlyRole === null) {
+                screen_rb_roles($chat, $messageId, $panelId);
+                return;
+            }
+            /* هر نقشی — چه از نقش آماده ساخته شده چه سفارشی — با ویرایشگر باز
+               می‌شود تا سرعت، IP، سرویس‌ها و دسترسی‌ها یک‌جا قابل تغییر باشند. */
+            screen_rb_role_editor($chat, $messageId, $panelId, $onlyId);
+            return;
+        }
+        case 'roleadd':
+            screen_rb_role_new($chat, $messageId, $panelId);
+            return;
+        case 'rcustom':
+            screen_rb_role_custom($chat, $messageId, $panelId);
+            return;
+        case 'radd': {
+            $base = (string) ($parts[4] ?? 'standard');
+            if (!isset(rb_base_presets()[$base])) {
+                $base = 'standard';
+            }
+            /* سه پرسش قبل از ساخت: سرعت، IP، سرویس‌ها. همان نقش آماده چند بار
+               مجاز است (نامش خودکار «معمولی ۲» می‌شود) تا هر نسخه محدودیت یا
+               سرویس خودش را داشته باشد. اگر پیش‌نویس همین نقش باز باشد،
+               انتخاب‌های قبلی (سرعت/IP/سرویس) پاک نمی‌شوند. */
+            $open = State::get($uid);
+            $same = ($open['state'] ?? '') === 'rb_preset'
+                && (int) ($open['data']['panel_id'] ?? 0) === $panelId
+                && (string) ($open['data']['base'] ?? '') === $base;
+            if (!$same) {
+                rb_preset_save_state($uid, ['panel_id' => $panelId, 'base' => $base,
+                    'ip' => 0, 'speed' => 0, 'services' => []]);
+            }
+            screen_rb_preset($chat, $messageId, $panelId, $base);
+            return;
+        }
+        case 'pr': {
+            /* نقش آماده: ad:rb:pr:{panelId}:{base}:{action}[:{svcId}] */
+            $base = (string) ($parts[4] ?? 'standard');
+            if (!isset(rb_base_presets()[$base])) {
+                $base = 'standard';
+            }
+            $action = (string) ($parts[5] ?? '');
+            if ($action === 'back') {
+                State::clear($uid);
+                screen_rb_role_new($chat, $messageId, $panelId);
+                return;
+            }
+            if ($action === 'form') {
+                screen_rb_preset($chat, $messageId, $panelId, $base);
+                return;
+            }
+            if ($action === 'tpl') {
+                $keys = rb_panel_role_template($panelId, $base, true);
+                Tg::answer((string) $messageId, $keys === []
+                    ? '❌ پنل جواب نداد؛ پیش‌فرض داخلی می‌ماند.'
+                    : '✅ ' . fa_digits(count($keys)) . ' دسترسی از خودِ پنل خوانده شد', $keys === []);
+                screen_rb_preset($chat, $messageId, $panelId, $base);
+                return;
+            }
+            if ($action === 'svpg') {
+                screen_rb_preset_services($chat, $messageId, $panelId, $base);
+                return;
+            }
+            $d = rb_preset_state($uid, $panelId, $base);
+            if ($action === 'speed' || $action === 'ip') {
+                /* draft همراه ویزارد می‌رود، چون State با شروع پرسش عوض می‌شود و
+                   مقدار قبلی (مثلاً سرعت) نباید گم شود. */
+                wiz_start($uid, 'rb_limit_ask', rb_limit_ask_steps($action),
+                    ['scope' => 'preset', 'field' => $action, 'panel_id' => $panelId,
+                     'base' => $base, 'draft' => $d]);
+                return;
+            }
+            if ($action === 'sv') {
+                $svcId = (int) ($parts[6] ?? 0);
+                $services = array_values(array_filter(array_map('intval',
+                    (array) ($d['services'] ?? []))));
+                $services = in_array($svcId, $services, true)
+                    ? array_values(array_diff($services, [$svcId]))
+                    : array_merge($services, [$svcId]);
+                $d['services'] = $services;
+                rb_preset_save_state($uid, $d);
+                screen_rb_preset_services($chat, $messageId, $panelId, $base);
+                return;
+            }
+            if ($action === 'save') {
+                $speed = max(0, (int) ($d['speed'] ?? 0));
+                $ip = max(0, (int) ($d['ip'] ?? 0));
+                $services = array_values(array_filter(array_map('intval',
+                    (array) ($d['services'] ?? []))));
+                $roleId = rb_role_create_from_base($panelId, $base, '', 'preset',
+                    $speed, $ip, $services);
+                State::clear($uid);
+                $role = rb_role_get($roleId);
+                Tg::answer((string) $messageId, '✅ نقش «'
+                    . (string) ($role['name'] ?? rb_base_label($base)) . '» ساخته شد');
+                screen_rb_roles($chat, $messageId, $panelId);
+                return;
+            }
+            screen_rb_preset($chat, $messageId, $panelId, $base);
+            return;
+        }
+        case 'rcadd': {
+            $base = (string) ($parts[4] ?? 'standard');
+            if (!isset(rb_base_presets()[$base])) {
+                $base = 'standard';
+            }
+            /* تا «ذخیره» زده نشود هیچ نقشی در «نقش‌های من» ساخته نمی‌شود؛
+               فقط پیش‌نویس نگه داشته می‌شود. */
+            State::clear($uid);
+            rb_role_store_draft($uid, $panelId, rb_preset_keys($base), [], 0, 0, '', 0, $base);
+            screen_rb_role_editor($chat, $messageId, $panelId, 0);
+            return;
+        }
+        case 'pg': {
+            $roleId = (int) ($parts[4] ?? 0);
+            $group = (string) ($parts[5] ?? '');
+            screen_rb_role_editor($chat, $messageId, $panelId, $roleId, $group);
+            return;
+        }
+        case 'ln': {
+            $roleId = (int) ($parts[4] ?? 0);
+            $view = rb_role_limits_view($uid, $panelId, $roleId);
+            rb_show($chat, $messageId, $view['text'], $view['buttons']);
+            return;
+        }
+        case 'ask': {
+            $roleId = (int) ($parts[4] ?? 0);
+            $field = (string) ($parts[5] ?? '');
+            if ($field === 'lim') {
+                $field = 'lim:' . (string) ($parts[6] ?? '');
+            }
+            screen_rb_role_ask($chat, $messageId, $panelId, $roleId, $field);
+            return;
+        }
+        case 'askback': {
+            $roleId = (int) ($parts[4] ?? 0);
+            State::clear($uid);
+            screen_rb_role_editor($chat, $messageId, $panelId, $roleId);
+            return;
+        }
+        case 't': {
+            $roleId = (int) ($parts[4] ?? 0);
+            $code = (string) ($parts[5] ?? '');
+            $group = (string) ($parts[6] ?? '');
+            [$okRole, $role] = rb_role_draft($uid, $panelId, $roleId);
+            $baseScope = (string) ($role['role'] ?? 'standard');
+            if (!rb_role_allows_key($baseScope, $code)) {
+                /* کلیدی که مالِ نقش دیگری است (مثلاً سودو برای نقش معمولی) */
+                Tg::answer((string) $messageId, 'این دسترسی برای این نقش قابل تنظیم نیست.', true);
+                screen_rb_role_editor($chat, $messageId, $panelId, $roleId, $group);
+                return;
+            }
+            $perms = rb_role_permission_keys($role);
+            $perms = in_array($code, $perms, true)
+                ? array_values(array_diff($perms, [$code])) : array_merge($perms, [$code]);
+            rb_role_store_draft($uid, $panelId, $perms, rb_role_service_ids($role),
+                (int) $role['speed_limit'], (int) $role['ip_limit'], '',
+                (int) ($role['id'] ?? 0), (string) ($role['role'] ?? ''));
+            screen_rb_role_editor($chat, $messageId, $panelId, $roleId, $group);
+            return;
+        }
+        case 'srv': {
+            $roleId = (int) ($parts[4] ?? 0);
+            screen_rb_services($chat, $messageId, $panelId, $roleId);
+            return;
+        }
+        case 'sv': {
+            $roleId = (int) ($parts[4] ?? 0);
+            $svcId = (int) ($parts[5] ?? 0);
+            $group = (string) ($parts[6] ?? '');
+            [$okRole, $role] = rb_role_draft($uid, $panelId, $roleId);
+            $services = rb_role_service_ids($role);
+            $services = in_array($svcId, $services, true)
+                ? array_values(array_diff($services, [$svcId])) : array_merge($services, [$svcId]);
+            rb_role_store_draft($uid, $panelId, rb_role_permission_keys($role), $services,
+                (int) $role['speed_limit'], (int) $role['ip_limit'], '',
+                (int) ($role['id'] ?? 0), (string) ($role['role'] ?? ''));
+            if ($group === 'srv') {
+                screen_rb_services($chat, $messageId, $panelId, $roleId);
+            } else {
+                screen_rb_role_editor($chat, $messageId, $panelId, $roleId, $group);
+            }
+            return;
+        }
+        case 'lim': {
+            $roleId = (int) ($parts[4] ?? 0);
+            $field = (string) ($parts[5] ?? '');
+            $value = (int) ($parts[6] ?? 0);
+            [$okRole, $role] = rb_role_draft($uid, $panelId, $roleId);
+            $speed = (int) $role['speed_limit'];
+            $ip = (int) $role['ip_limit'];
+            if ($field === 'speed') {
+                $speed = max(0, min(1000, $value));
+            } else {
+                $ip = max(0, min(100, $value));
+            }
+            rb_role_store_draft($uid, $panelId, rb_role_permission_keys($role),
+                rb_role_service_ids($role), $speed, $ip, '',
+                (int) ($role['id'] ?? 0), (string) ($role['role'] ?? ''));
+            screen_rb_role_editor($chat, $messageId, $panelId, $roleId);
+            return;
+        }
+        case 'save': {
+            $roleId = (int) ($parts[4] ?? 0);
+            [$okRole, $role] = rb_role_draft($uid, $panelId, $roleId);
+            if (trim((string) ($role['name'] ?? '')) === '') {
+                Tg::answer((string) $messageId, '⚠️ اول «✏️ تنظیم نام نقش» را بزن؛ بدون نام ذخیره نمی‌شود.', true);
+                screen_rb_role_editor($chat, $messageId, $panelId, $roleId);
+                return;
+            }
+            $baseSave = isset(rb_base_presets()[(string) ($role['role'] ?? '')])
+                ? (string) $role['role'] : 'standard';
+            /* نقش فقط کلیدهای مجازِ خودش را ذخیره می‌کند */
+            $permsSave = json_encode(rb_role_filter_keys($baseSave,
+                rb_role_permission_keys($role)), JSON_UNESCAPED_UNICODE);
+            $svcSave = json_encode(rb_role_service_ids($role));
+            if ($okRole && (int) $role['id'] > 0) {
+                DB::exec('UPDATE rb_roles SET role=?, permissions=?, services=?, speed_limit=?, '
+                    . 'ip_limit=?, limits=? WHERE id=?',
+                    [$baseSave, $permsSave, $svcSave,
+                     (int) $role['speed_limit'], (int) $role['ip_limit'],
+                     json_encode(rb_role_limits($role)), (int) $role['id']]);
+            } else {
+                /* نقش سفارشی فقط همین‌جا (بعد از «ذخیره») به «نقش‌های من» اضافه می‌شود. */
+                DB::exec('INSERT INTO rb_roles(panel_id, name, role, permissions, services, '
+                    . 'users_limit, speed_limit, ip_limit, note, limits, active, created_at) '
+                    . 'VALUES(?,?,?,?,?,?,?,?,?,?,1,?)',
+                    [$panelId, mb_substr(trim((string) $role['name']), 0, 60), $baseSave,
+                     $permsSave, $svcSave, 0, (int) $role['speed_limit'],
+                     (int) $role['ip_limit'], 'custom', json_encode(rb_role_limits($role)),
+                     now_ts()]);
+            }
+            if ((int) $role['id'] > 0) {
+                /* نقش موجود: ذخیره و برگشت به همان ویرایشگر تا بقیهٔ بخش‌ها را هم
+                   بتوانی تنظیم کنی — نه پرش به فهرست نقش‌ها. */
+                Tg::answer((string) $messageId, '✅ ذخیره شد');
+                screen_rb_role_editor($chat, $messageId, $panelId, (int) $role['id']);
+                return;
+            }
+            Tg::answer((string) $messageId, '✅ نقش ساخته شد');
+            State::clear($uid);
+            screen_rb_roles($chat, $messageId, $panelId);
+            return;
+        }
+        case 'alignask': {
+            $need = rb_roles_need_align($panelId);
+            if ($need === []) {
+                Tg::answer((string) $messageId, 'همهٔ نقش‌ها همین حالا مطابق پنل هستند.');
+                screen_rb_roles($chat, $messageId, $panelId);
+                return;
+            }
+            $lines = '';
+            foreach ($need as $r) {
+                $lines .= '\n• <b>' . e((string) $r['name']) . '</b> — '
+                    . fa_digits(count(rb_role_permission_keys($r))) . ' → '
+                    . fa_digits(count(rb_role_template_keys($panelId, (string) ($r['role'] ?? 'standard'))))
+                    . ' دسترسی';
+            }
+            rb_show($chat, $messageId, '♻️ <b>همسان‌سازی با نقش اصلی پنل</b>' . "\n" . SEP
+                . '\nماتریس این نقش‌ها با نقش اصلی خودشان در پنل یکی نیست:' . $lines
+                . "\n\n" . '<i>دسترسی‌های فعلی با ماتریس نقش اصلی همان پنل جایگزین می‌شوند.</i>',
+                [[btn('✅ انجام بده', 'ad:rb:aligndo:' . $panelId, null, 'success')],
+                 [btn('« انصراف', 'ad:rb:roles:' . $panelId, null, 'danger')]]);
+            return;
+        }
+        case 'aligndo': {
+            $done = rb_roles_align($panelId);
+            Tg::answer((string) $messageId, $done > 0 ? '✅ ' . fa_digits($done) . ' نقش همسان شد' : 'چیزی برای تغییر نبود');
+            screen_rb_roles($chat, $messageId, $panelId);
+            return;
+        }
+        case 'delask': {
+            $roleId = (int) ($parts[4] ?? 0);
+            screen_rb_role_delete_confirm($chat, $messageId, $panelId, $roleId);
+            return;
+        }
+        case 'del': {
+            $roleId = (int) ($parts[4] ?? 0);
+            $used = (int) DB::val('SELECT COUNT(*) FROM products WHERE role_id=? AND panel_id=?',
+                [$roleId, $panelId], 0);
+            if ($used > 0) {
+                Tg::answer((string) $messageId, 'این نقش روی ' . fa_digits($used) . ' محصول استفاده شده.', true);
+                return;
+            }
+            DB::exec('DELETE FROM rb_roles WHERE id=?', [$roleId]);
+            State::clear($uid);
+            screen_rb_roles($chat, $messageId, $panelId);
+            return;
+        }
+        case 'test': {
+            $panel = rb_panel($panelId);
+            [$ok, $note] = $panel === null ? [false, 'پنل پیدا نشد'] : panel_test($panel);
+            Tg::answer((string) $messageId, ($ok ? '✅ ' : '❌ ') . mb_substr($note, 0, 150), !$ok);
+            screen_rb_panel($chat, $messageId, $panelId);
+            return;
+        }
+        case 'svc': {
+            $panel = rb_panel($panelId);
+            if ($panel !== null) {
+                $GLOBALS['rb_services_' . $panelId] = null;
+                $list = rb_panel_services($panel);
+                Tg::answer((string) $messageId, '🧩 ' . fa_digits(count($list)) . ' سرویس خوانده شد');
+            }
+            screen_rb_panel($chat, $messageId, $panelId);
+            return;
+        }
+        case 'creds':
+        case 'key':
+            wiz_start($uid, 'rb_key', [
+                step_def('api_key', 'کلید API تازهٔ پنل ربکا را بفرست — با <code>rk_</code> شروع می‌شود',
+                    'text', null, '🔑 تغییر کلید API'),
+            ], ['panel_id' => $panelId]);
+            return;
+        case 'path':
+            wiz_start($uid, 'rb_path', [
+                step_def('dashboard_path', 'مسیر ورود مشتری بعد از لینک پنل (مثلاً <code>/dashboard/</code>)',
+                    'text', '/dashboard/', '🔗 مسیر ورود'),
+            ], ['panel_id' => $panelId]);
+            return;
+        default:
+            screen_rb_panel($chat, $messageId, $panelId);
+            return;
+    }
+}
+
+/**
+ * نقش آماده فقط‌خواندنی است (دسترسی‌هایش همان پیش‌فرض ربکاست) — ولی حذف و
+ * مشاهدهٔ جزئیاتش باید کار کند. حذف همیشه با یک پیام تأیید انجام می‌شود.
+ */
+function rb_role_readonly_view(int $panelId, array $role): array
+{
+    $panel = rb_panel($panelId);
+    $base = (string) ($role['role'] ?? 'standard');
+    $meta = rb_base_presets()[$base] ?? null;
+    $perms = rb_role_permission_keys($role);
+    $services = rb_role_service_ids($role);
+    $speed = (int) ($role['speed_limit'] ?? 0);
+    $ip = (int) ($role['ip_limit'] ?? 0);
+    $roleId = (int) ($role['id'] ?? 0);
+    $used = (int) DB::val('SELECT COUNT(*) FROM products WHERE role_id=? AND panel_id=?',
+        [$roleId, $panelId], 0);
+
+    $text = ($meta['emoji'] ?? '🎭') . ' <b>' . e((string) ($role['name'] ?? rb_base_label($base)))
+        . '</b>' . "\n" . SEP . "\n"
+        . '🔑 دسترسی‌ها: <b>' . fa_digits(count($perms)) . '</b> از '
+        . fa_digits(count(rb_permission_catalog())) . "\n";
+    foreach (rb_permission_groups() as $gkey => $gmeta) {
+        $keys = rb_group_keys($gkey);
+        if ($keys === []) {
+            continue;
+        }
+        $on = count(array_intersect($keys, $perms));
+        $text .= '   ' . $gmeta[0] . ': ' . fa_digits($on) . ' از ' . fa_digits(count($keys)) . "\n";
+    }
+    $text .= '⚡ سقف سرعت هر کاربر: <b>' . ($speed > 0 ? fa_digits($speed) . ' مگابیت' : 'نامحدود') . "</b>\n"
+        . '📱 محدودیت IP: <b>' . ($ip > 0 ? fa_digits($ip) . ' دستگاه' : 'نامحدود') . "</b>\n"
+        . '🧩 سرویس‌ها: <b>' . ($services === [] ? 'همه' : fa_digits(count($services)) . ' انتخاب‌شده') . "</b>\n"
+        . '📦 محصولات استفاده‌کننده: <b>' . fa_digits($used) . "</b>\n" . SEP . "\n"
+        . '<i>این نقش، نسخهٔ آمادهٔ ربکاست و دسترسی‌هایش تغییر نمی‌کند. برای سرعت/IP/سرویس '
+        . 'متفاوت، از «➕ افزودن نقش» یک نسخهٔ دیگر بساز.</i>';
+
+    $buttons = [];
+    if ($used === 0) {
+        $buttons[] = [btn('🗑 حذف این نقش', 'ad:rb:delask:' . $panelId . ':' . $roleId, null, 'danger')];
+    } else {
+        $buttons[] = [btn('⛔️ روی ' . fa_digits($used) . ' محصول استفاده شده — حذف ممکن نیست',
+            'ad:rb:role:' . $panelId . ':' . $roleId, null, 'primary')];
+    }
+    $buttons[] = [btn('🎭 نسخهٔ دیگر این نقش', 'ad:rb:radd:' . $panelId . ':' . $base, null, 'success')];
+    $buttons[] = [btn('بازگشت به نقش‌ها', 'ad:rb:roles:' . $panelId, null, 'danger')];
+    return ['text' => $text, 'buttons' => $buttons];
+}
+
+function screen_rb_role_readonly(int|string $chat, ?int $messageId, int $panelId, array $role): void
+{
+    $view = rb_role_readonly_view($panelId, $role);
+    rb_show($chat, $messageId, $view['text'], $view['buttons']);
+}
+
+/** تأیید حذف نقش — حذف بدون تأیید انجام نمی‌شود. */
+function screen_rb_role_delete_confirm(int|string $chat, ?int $messageId, int $panelId, int $roleId): void
+{
+    $role = rb_role_get($roleId);
+    if ($role === null || (int) $role['panel_id'] !== $panelId) {
+        screen_rb_roles($chat, $messageId, $panelId);
+        return;
+    }
+    $used = (int) DB::val('SELECT COUNT(*) FROM products WHERE role_id=? AND panel_id=?',
+        [$roleId, $panelId], 0);
+    if ($used > 0) {
+        Tg::answer((string) $messageId, 'این نقش روی ' . fa_digits($used) . ' محصول استفاده شده.', true);
+        screen_rb_role_readonly($chat, $messageId, $panelId, $role);
+        return;
+    }
+    $text = '🗑 <b>حذف نقش</b>' . "\n" . SEP . "\n"
+        . 'نقش: <b>' . e((string) ($role['name'] ?? '')) . '</b> · <code>' . fa_digits($roleId) . "</code>\n\n"
+        . 'این نقش از فهرست پاک می‌شود. ادمین‌های ساخته‌شده روی پنل دست‌نخورده می‌مانند.' . "\n"
+        . '<i>مطمئنی؟</i>';
+    rb_show($chat, $messageId, $text, [
+        [btn('✅ بله، حذف کن', 'ad:rb:del:' . $panelId . ':' . $roleId, null, 'danger')],
+        [btn('« انصراف', 'ad:rb:role:' . $panelId . ':' . $roleId, null, 'primary')],
+    ]);
+}
+
+/* --------------------------------------------------------- role draft helpers */
+
+/** پیش‌نویس نقش در State می‌ماند تا هر کلید بدون ذخیره‌شدن در DB تغییر کند. */
+function rb_role_draft(int $uid, int $panelId, int $roleId): array
+{
+    $state = State::get($uid);
+    if (($state['state'] ?? '') === 'rb_role_draft' && (int) ($state['data']['panel_id'] ?? 0) === $panelId
+        && (int) ($state['data']['role_id'] ?? 0) === $roleId && !empty($state['data']['draft'])) {
+        return [true, (array) $state['data']['draft']];
+    }
+    $role = $roleId > 0 ? rb_role_get($roleId) : null;
+    $draft = $role ?? [
+        'id' => 0, 'panel_id' => $panelId, 'name' => '', 'role' => 'standard',
+        'permissions' => json_encode(['users.create', 'users.delete', 'users.reset_usage',
+            'users.revoke', 'users.manage_speed_limit', 'users.manage_ip_limit']),
+        'services' => '[]', 'speed_limit' => 0, 'ip_limit' => 0,
+    ];
+    $draft['id'] = (int) ($draft['id'] ?? 0);
+    rb_role_store_draft($uid, $panelId, rb_role_permission_keys($draft),
+        rb_role_service_ids($draft), (int) ($draft['speed_limit'] ?? 0), (int) ($draft['ip_limit'] ?? 0),
+        (string) ($draft['name'] ?? ''), $roleId, (string) ($draft['role'] ?? ''));
+    return [true, $draft];
+}
+
+function rb_role_store_draft(int $uid, int $panelId, array $perms, array $services,
+                             int $speed, int $ip, string $name = '', int $roleId = -1,
+                             string $base = '', ?array $limits = null): void
+{
+    $state = State::get($uid);
+    $prev = ($state['state'] ?? '') === 'rb_role_draft' ? (array) ($state['data']['draft'] ?? []) : [];
+    if ($name === '' && !empty($prev['name'])) {
+        $name = (string) $prev['name'];
+    }
+    if ($roleId < 0) {
+        $roleId = (int) ($prev['id'] ?? 0);
+    }
+    /* نقش پایه (standard/sudo/full_access) با هر ذخیرهٔ پیش‌نویس نمی‌پرد. */
+    $base = $base !== '' ? $base : (string) ($prev['role'] ?? '');
+    if ($base === '' && $roleId > 0) {
+        $row = rb_role_get($roleId);
+        $base = (string) ($row['role'] ?? 'standard');
+    }
+    if (!isset(rb_base_presets()[$base])) {
+        $base = 'standard';
+    }
+    /* محدودیت‌های عددی ادمین هم در پیش‌نویس می‌مانند. */
+    if ($limits === null) {
+        $limits = is_array($prev['limits'] ?? null) ? (array) $prev['limits'] : [];
+        if ($limits === [] && $roleId > 0) {
+            $limits = rb_role_limits((array) (rb_role_get($roleId) ?? []));
+        }
+    }
+    $draft = [
+        'id' => $roleId,
+        'panel_id' => $panelId,
+        'name' => $name,
+        'role' => $base,
+        'limits' => $limits,
+        'permissions' => json_encode(array_values($perms)),
+        'services' => json_encode(array_values($services)),
+        'speed_limit' => $speed,
+        'ip_limit' => $ip,
+    ];
+    State::set($uid, 'rb_role_draft', ['panel_id' => $panelId, 'role_id' => $roleId, 'draft' => $draft]);
+}
+
+/* ------------------------------------------------------- product wizard (rb) */
+
+/** گام‌های ساخت محصول روی پنل ربکا — حالت حجمی یا نامحدود. */
+function rb_product_steps(string $mode, int $catId): array
+{
+    return [
+        step_def('name', 'نام محصول را بفرستید — مثلاً: پنل تانل', 'text', null, '➕ محصول ربکا'),
+        step_def('emoji', 'ایموجی محصول — یا - برای ' . ($mode === 'unlimited' ? '♾️' : '💎'),
+            'text', $mode === 'unlimited' ? '♾️' : '💎'),
+        step_def('role_id', "🎭 نقش این محصول را انتخاب کنید:\n"
+            . '<i>نقش، همان بستهٔ دسترسی است که در «پنل‌های من» ساخته‌اید.</i>',
+            'pick', 0, '🎭 انتخاب نقش', 'rb_roles'),
+    ];
+}
+
+/** دکمه‌های انتخاب نقش ربکا (همان نقش‌های ساخته‌شده روی همین پنل). */
+function rb_role_pick_rows(int $panelId): array
+{
+    $rows = [];
+    foreach (rb_roles_all($panelId) as $role) {
+        $rows[] = [btn('🎭 ' . (string) $role['name'], 'wiz:' . (int) $role['id'], null, 'success')];
+    }
+    return $rows;
+}
+
+/* --------------------------------------- یک پیام، دو انتخاب: IP و سرعت */
+
+function rb_limits_state(int $uid): ?array
+{
+    $state = State::get($uid);
+    return ($state['state'] ?? '') === 'rb_limits' ? (array) $state['data'] : null;
+}
+
+function screen_rb_limits(int|string $chat, ?int $messageId): void
+{
+    $uid = (int) $chat;
+    $d = rb_limits_state($uid);
+    if ($d === null) {
+        Tg::show($chat, $messageId, 'این مرحله منقضی شده؛ دوباره محصول را بسازید.',
+            [[btn('📦 محصولات', 'ad:cats', null, 'danger')]]);
+        return;
+    }
+    $ip = (int) ($d['ip'] ?? 0);
+    $sp = (int) ($d['speed'] ?? 0);
+    $text = '🎛 <b>سقف هر کاربر</b> — ' . e((string) ($d['name'] ?? '')) . "\n\n"
+        . '⚡ سقف سرعت: <b>' . ($sp > 0 ? fa_digits($sp) . ' مگابیت' : 'نامحدود') . "</b>\n"
+        . '📱 محدودیت IP: <b>' . ($ip > 0 ? fa_digits($ip) . ' دستگاه' : 'نامحدود') . "</b>\n\n"
+        . '<i>در هر دو مورد خالی/۰ یعنی نامحدود. روی هر دکمه بزن و عدد را بفرست.</i>';
+    $buttons = [
+        [rb_btn_state('⚡ تنظیم سقف سرعت هر کاربر'
+            . ($sp > 0 ? ' · ✅ ' . fa_digits($sp) . ' مگ' : ' · نامحدود'),
+            'ad:rbl:ask:prod:0:0:speed', $sp > 0)],
+        [rb_btn_state('📱 تنظیم محدودیت IP'
+            . ($ip > 0 ? ' · ✅ ' . fa_digits($ip) . ' دستگاه' : ' · نامحدود'),
+            'ad:rbl:ask:prod:0:0:ip', $ip > 0)],
+        [rb_btn_state('➡️ ادامه', 'ad:rbl:go', true)],
+        [btn('« لغو', 'cancel', null, 'danger')],
+    ];
+    rb_show($chat, $messageId, $text, $buttons);
+}
+
+/** ساخت نهایی محصول ربکا با مقادیری که در گام‌ها و پیام سقف‌ها جمع شده. */
+function rb_product_create(int $uid, array $d, array $prices): void
+{
+    $mode = (string) ($d['mode'] ?? 'metered');
+    $catId = (int) ($d['cat_id'] ?? 0);
+    $panelId = (int) ($d['panel_id'] ?? 0);
+    $panel = rb_panel($panelId);
+    if ($panel === null) {
+        Tg::send($uid, '❌ پنل پیدا نشد؛ دوباره محصول را بسازید.',
+            [[btn('📦 محصولات', 'ad:cats', null, 'danger')]]);
+        return;
+    }
+    $roleId = (int) ($d['role_id'] ?? 0);
+    $role = $roleId > 0 ? rb_role_get($roleId) : null;
+    if ($role === null) {
+        Tg::send($uid, "❌ نقش انتخاب نشد؛ محصول ساخته نشد.",
+            [[btn('🎭 نقش‌های پنل', 'ad:rb:roles:' . $panelId, null, 'danger')]]);
+        return;
+    }
+    $hourly = max(0, (int) ($prices['hourly_price'] ?? 0));
+    $perGb = $mode === 'unlimited' ? 0 : max(0, (int) ($prices['per_gb_price'] ?? 0));
+    $perUser = $mode === 'unlimited' ? max(0, (int) ($prices['per_user_price'] ?? 0)) : 0;
+    /* محدودیت IP و سرعت از خودِ نقش می‌آید؛ در ساخت محصول دوباره پرسیده نمی‌شود. */
+    $deviceLimit = max(0, (int) ($role['ip_limit'] ?? 0));
+    $speedLimit = max(0, (int) ($role['speed_limit'] ?? 0));
+    $name = trim((string) ($d['name'] ?? ''));
+    $emoji = trim((string) ($d['emoji'] ?? '')) === '-' ? '' : trim((string) ($d['emoji'] ?? ''));
+    if ($emoji === '') {
+        $emoji = $mode === 'unlimited' ? '♾️' : '💎';
+    }
+    $groupIds = '[]';
+    try {
+        $client = panel_client($panel);
+        if ($client instanceof RbPanel) {
+            $gid = $client->group_ensure($name);
+            if ($gid > 0) {
+                $groupIds = json_encode([$gid]);
+            }
+        }
+    } catch (Throwable $ex) {
+        log_line('warning', 'rb group_ensure failed: ' . $ex->getMessage());
+    }
+    if ($mode === 'unlimited') {
+        $productId = DB::exec('INSERT INTO products(name, emoji, note, category, category_id, '
+            . 'role_id, group_ids, max_users, device_limit, days, data_cap_gb, per_gb_price, '
+            . 'hourly_price, min_balance, renew_price, slots_needed, panel_prefix, trial, '
+            . 'active, created_at, panel_id, sale_type, per_user_price, min_users, '
+            . 'unlimited_billing_mode, prepaid_amount, speed_limit_mbps) '
+            . 'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            [$name, $emoji, '', 'v2ray', $catId, $roleId, $groupIds, 0, $deviceLimit, 0, 0, 0,
+             $hourly, 0, 0, 1, '', 0, 1, now_ts(), $panelId, PRODUCT_SALE_UNLIMITED_USERS,
+             $perUser, 1, UNLIMITED_BILLING_HOURLY, 0, $speedLimit]);
+    } else {
+        $productId = DB::exec('INSERT INTO products(name, emoji, category, category_id, '
+            . 'role_id, group_ids, max_users, device_limit, days, data_cap_gb, per_gb_price, '
+            . 'hourly_price, min_balance, renew_price, slots_needed, panel_prefix, trial, '
+            . 'active, created_at, panel_id, speed_limit_mbps) '
+            . 'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            [$name, $emoji, 'v2ray', $catId, $roleId, $groupIds, 10, $deviceLimit, 30, 0,
+             $perGb, $hourly, 0, 0, 1, '', 0, 1, now_ts(), $panelId, $speedLimit]);
+    }
+    State::clear($uid);
+    $text = '✅ محصول ربکا #' . $productId . " ساخته شد.\n\n"
+        . $emoji . ' <b>' . e($name) . "</b>\n"
+        . '🔌 پنل: ' . e((string) $panel['name']) . "\n"
+        . '🎭 نقش: ' . e((string) $role['name']) . "\n"
+        . '📱 محدودیت IP: ' . ($deviceLimit > 0 ? fa_digits($deviceLimit) : 'بدون محدودیت') . "\n"
+        . '⚡ محدودیت سرعت: ' . ($speedLimit > 0 ? fa_digits($speedLimit) . ' Mbps' : 'بدون محدودیت') . "\n"
+        . ($mode === 'unlimited'
+            ? '🏷 اجارهٔ ساعتی پنل: ' . ($hourly > 0 ? money($hourly) . ' در ساعت' : 'ندارد') . "\n"
+              . '👤 هر کاربرِ آنلاین: ' . ($perUser > 0 ? money($perUser) . ' در ساعت' : 'رایگان') . "\n"
+            : '💵 هر گیگ مصرف: ' . money($perGb) . "\n"
+              . '⏱ قیمت ساعتی: ندارد (فقط به ازای مصرف)' . "\n")
+        . ($groupIds !== '[]' ? "\n👥 گروه «" . e($name) . "» روی پنل ساخته شد.\n" : '')
+        . "\n<i>تحویل هر سفارش: یک ادمین با همین نقش در پنل ربکا ساخته می‌شود.</i>";
+    Tg::send($uid, $text, [
+        [btn('👁 پیش‌نمایش محصول', 'ad:prod:' . $productId)],
+        [btn('➕ محصول بعدی', 'ad:cat:' . $catId . ':new', null, 'success')],
+        [btn('« بازگشت به دسته', 'ad:cat:' . $catId, null, 'danger')],
+    ]);
+}
+
+/* ------------------------------------------------- ثبت پنل ربکا از ویزارد */
+
+/** ذخیرهٔ یک پنل ربکا (یوزرنیم/رمز) + تست اتصال + باز کردن کارت پنل. */
+function panel_save_rebecca(int|string $chat, string $name, string $url,
+                            string $apiKey, string $path): int
+{
+    $url = normalize_panel_url($url);
+    $count = (int) DB::val('SELECT COUNT(*) FROM pg_panels', [], 0);
+    $panelName = trim($name) !== '' ? trim($name) : 'ربکا ' . fa_digits($count + 1);
+    $path = panel_dashboard_path_normalize($path) ?? '/dashboard/';
+    $panelId = DB::exec('INSERT INTO pg_panels(name, url, api_key, kind, username, password, '
+        . 'dashboard_path, is_default, active, created_at) VALUES(?,?,?,?,?,?,?,?,1,?)',
+        [$panelName, $url, trim($apiKey), 'rebecca', '', '', $path,
+         $count === 0 ? 1 : 0, now_ts()]);
+    $row = DB::one('SELECT * FROM pg_panels WHERE id=?', [$panelId]);
+    [$okTest, $note] = $row ? panel_test($row) : [false, 'پنل پیدا نشد'];
+    if ($okTest) {
+        post_report('🟣 <b>پنل ربکا وصل شد</b>' . "\n"
+            . 'نام: ' . e($panelName) . "\n<code>" . e($url) . '</code>', 'panel');
+    }
+    Tg::send($chat, ($okTest ? '✅ پنل «' : '⚠️ پنل «') . e($panelName) . '» ذخیره شد.' . "\n\n"
+        . ($okTest ? '✅ ' : '❌ ') . e($okTest ? mb_substr($note, 0, 220) : $note) . "\n\n"
+        . ($okTest ? 'حالا نقش‌های این پنل را بساز.' : 'یوزرنیم/رمز یا آدرس را اصلاح کن.'));
+    screen_rb_panel($chat, null, $panelId);
+    return $panelId;
+}
 if (PHP_SAPI === 'cli-server') {
     web_handle();
     return;

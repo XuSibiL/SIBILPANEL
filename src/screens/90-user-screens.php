@@ -219,7 +219,7 @@ function product_detail_text(array $product): string
             . '♾️ <b>پنل نامحدود</b>' . "\n"
             . '💵 قیمت هر کاربر: <b>' . money(unlimited_user_price($product)) . "</b>\n"
             . '👥 تعداد کاربر: <b>هر تعدادی که بخواهی</b> — بدون سقف' . "\n"
-            . '📱 دستگاه هر کاربر: ' . fa_digits((int) ($product['device_limit'] ?? 0)) . "\n\n"
+            . '📱 دستگاه هر کاربر: ' . limit_text((int) ($product['device_limit'] ?? 0)) . "\n\n"
             . 'تعداد کاربر دلخواهتان را وارد می‌کنید و مبلغ فاکتور برابر است با تعداد کاربر × قیمت هر کاربر.'
             . "\n\n" . '<i>مدت اعتبار و محدودیت واقعی دستگاه‌ها مستقیماً از تنظیمات نقش در پنل پاسارگارد اعمال می‌شود.</i>';
     }
@@ -232,7 +232,7 @@ function product_detail_text(array $product): string
     return $product['emoji'] . ' <b>' . e($product['name']) . "</b>\n\n"
         . '👤 تعداد کاربر: ' . fa_digits((int) $product['max_users']) . "\n"
         . '📦 سقف حجم پنل: ' . $cap . "\n"
-        . '📱 دستگاه هر کاربر: ' . fa_digits((int) $product['device_limit']) . "\n"
+        . '📱 دستگاه هر کاربر: ' . limit_text((int) $product['device_limit']) . "\n"
         . '⏳ اعتبار پنل: ' . fa_digits((int) $product['days']) . " روز\n"
         . '💵 قیمت هر گیگ: ' . money((int) $product['per_gb_price']) . "\n"
         . '⏱ اجاره / ساعت: ' . money((int) $product['hourly_price']) . "\n"
@@ -309,6 +309,10 @@ function prepaid_hours(): int
 /** مبلغ پیش‌پرداخت = قیمت ساعتی × ساعت‌های پیش‌پرداخت */
 function panel_prepaid_amount(array $product): int
 {
+    /* پنل حجمیِ ربکا فقط «به ازای مصرف» است: نه پیش‌پرداخت ساعتی، نه کسر ساعتی. */
+    if (product_panel_is_rebecca($product)) {
+        return 0;
+    }
     $hourly = max(0, (int) ($product['hourly_price'] ?? 0));
     if ($hourly === 0 || !set_bool('billing_hourly', true)) {
         return 0;
@@ -1269,6 +1273,26 @@ function screen_trial_product(int|string $chat, ?int $messageId, int $uid, int $
     ]);
 }
 
+/**
+ * آیا پنل مؤثرِ این محصول از نوع ربکاست؟
+ * ربکا نام کاربری دلخواه نمی‌گیرد (نام‌هایش رندوم خودِ پنل است)؛ فقط پاسارگارد
+ * «نام کاربری دلخواه» می‌پرسد.
+ */
+function product_panel_is_rebecca(?array $product): bool
+{
+    if ($product === null) {
+        return false;
+    }
+    $row = null;
+    if (!empty($product['panel_id'])) {
+        $row = DB::one('SELECT * FROM pg_panels WHERE id=?', [(int) $product['panel_id']]);
+    }
+    if ($row === null) {
+        $row = DB::one('SELECT * FROM pg_panels WHERE active=1 ORDER BY is_default DESC, id LIMIT 1');
+    }
+    return $row !== null && panel_kind($row) === 'rebecca';
+}
+
 /** انتخاب نوع نام کاربری — برای خرید، خرید نامحدود و تست */
 function screen_username_choice(int|string $chat, ?int $messageId, int $productId,
                                 string $mode, int $unlimitedUsers = 0): void
@@ -1277,6 +1301,18 @@ function screen_username_choice(int|string $chat, ?int $messageId, int $productI
     if ($mode === 'trial' && !trial_product_allowed($product)) {
         ui_show($chat, $messageId, 'این محصول برای سرویس تست در دسترس نیست.',
             [[btn('« تست پنل', 'menu:trial', null, 'danger')]]);
+        return;
+    }
+    /* ربکا: هیچ سؤالی دربارهٔ نام کاربری پرسیده نمی‌شود؛ ربات نام و رمز رندوم
+       می‌سازد و سفارش همان‌جا شروع می‌شود. */
+    if (product_panel_is_rebecca($product)) {
+        $randName = random_panel_username();
+        if ($mode === 'trial') {
+            start_trial_order((int) $chat, $chat, $messageId, $productId, $randName);
+        } else {
+            start_panel_order((int) $chat, $chat, $messageId, $productId, $randName,
+                $unlimitedUsers);
+        }
         return;
     }
     $title = $mode === 'trial' ? '🧪 پنل تست' : '🛒 خرید پنل';
@@ -1558,7 +1594,7 @@ function panel_live_info(array $panel, bool $withDevices = true): array
         return $out;
     }
     try {
-        $client = new PgPanel($pgRow);
+        $client = panel_client($pgRow);
         /* مصرف فقط از ادمینِ همین پنل خوانده می‌شود (نه آمار کل پنل) */
         $info = panel_usage_bytes($pgRow, (int) ($panel['panel_admin_id'] ?? 0),
             (string) $panel['panel_username']);
@@ -1848,7 +1884,7 @@ function panel_delete_own(array $panel): array
     $usersDeleted = 0;
     if ($panelRow !== null) {
         try {
-            $purge = (new PgPanel($panelRow))->delete_admin_with_users(
+            $purge = (panel_client($panelRow))->delete_admin_with_users(
                 (string) $panel['panel_username']);
             $usersDeleted = (int) ($purge['users'] ?? 0);
         } catch (Throwable $ex) {
@@ -1892,7 +1928,7 @@ function panel_change_password(int $panelId, string $password): array
         return [false, 'پنل پاسارگارد این پنل حذف شده است.'];
     }
     try {
-        (new PgPanel($pgRow))->set_password((string) $panel['panel_username'], $password);
+        (panel_client($pgRow))->set_password((string) $panel['panel_username'], $password);
     } catch (Throwable $ex) {
         return [false, 'تغییر رمز روی پنل انجام نشد: ' . mb_substr($ex->getMessage(), 0, 160)
             . "\n<i>مطمئن شو کلید API اجازهٔ admins.update دارد.</i>"];
@@ -1998,7 +2034,7 @@ function panel_reset_devices(int $panelId): array
         return [false, 'پنل پاسارگارد این پنل حذف شده است.'];
     }
     try {
-        $client = new PgPanel($pgRow);
+        $client = panel_client($pgRow);
         $users = $client->users_of((string) $panel['panel_username'], 200);
     } catch (Throwable $ex) {
         return [false, 'خواندن کاربران پنل انجام نشد: ' . mb_substr($ex->getMessage(), 0, 160)];

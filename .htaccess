@@ -1,0 +1,6 @@
+# deny direct web access to private files
+Options -Indexes
+<FilesMatch "(\.env|\.sqlite3|\.sqlite3-.*|\.db|\.sql(\.gz)?|\.panelbak|sibil\.php\.bak.*|\.log)$">
+    Require all denied
+</FilesMatch>
+RedirectMatch 404 /(\.env|logs/|backups/|.*\.sqlite3|.*\.sql\.gz|.*\.panelbak)

@@ -239,6 +239,22 @@ CREATE TABLE IF NOT EXISTS pg_panels (
     category_id  INTEGER
 );
 
+
+CREATE TABLE IF NOT EXISTS rb_roles (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    panel_id     INTEGER NOT NULL,
+    name         TEXT    NOT NULL,
+    role         TEXT    NOT NULL DEFAULT 'standard',
+    permissions  TEXT    NOT NULL DEFAULT '[]',
+    services     TEXT    NOT NULL DEFAULT '[]',
+    users_limit  INTEGER NOT NULL DEFAULT 0,
+    speed_limit  INTEGER NOT NULL DEFAULT 0,
+    ip_limit     INTEGER NOT NULL DEFAULT 0,
+    note         TEXT,
+    active       INTEGER NOT NULL DEFAULT 1,
+    created_at   INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS slots (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     tg_id      INTEGER NOT NULL,
@@ -626,9 +642,15 @@ function db_bootstrap(): void
                         'per_user_price' => 'INTEGER NOT NULL DEFAULT 0',
                         'min_users' => 'INTEGER NOT NULL DEFAULT 1',
                         'prepaid_amount' => 'INTEGER NOT NULL DEFAULT 0',
+                        'speed_limit_mbps' => 'INTEGER NOT NULL DEFAULT 0',
                         'unlimited_billing_mode' => "TEXT NOT NULL DEFAULT 'legacy'"],
+        'rb_roles' => ['limits' => "TEXT NOT NULL DEFAULT '{}'"],
         'pg_panels' => ['category_id' => 'INTEGER', 'api_key' => 'TEXT',
-                        'dashboard_path' => "TEXT NOT NULL DEFAULT '/dashboard/'"],
+                        'dashboard_path' => "TEXT NOT NULL DEFAULT '/dashboard/'",
+                        /* نوع پنل: pasarguard (کلید API) یا rebecca (یوزرنیم/رمز) */
+                        'kind' => "TEXT NOT NULL DEFAULT 'pasarguard'",
+                        'username' => "TEXT NOT NULL DEFAULT ''",
+                        'password' => "TEXT NOT NULL DEFAULT ''"],
         'discounts' => ['per_user' => 'INTEGER DEFAULT 1', 'first_only' => 'INTEGER DEFAULT 0',
                         'days' => 'INTEGER DEFAULT 30', 'hours' => 'INTEGER DEFAULT 0',
                         'created_at' => 'INTEGER DEFAULT 0',

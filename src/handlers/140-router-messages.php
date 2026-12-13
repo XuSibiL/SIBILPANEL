@@ -207,6 +207,11 @@ function handle_message_inner(array $message): void
             wiz_advance($message);
             return;
 
+        case 'rb_ask':
+            /* تنظیم درجای نقش ربکا: مقدار را می‌نشاند و همان پیام را ویرایش می‌کند */
+            rb_role_ask_apply($message);
+            return;
+
         case 'help_search':
             State::clear($uid);
             $hits = help_matches($text, admin_can($uid, 'full'));

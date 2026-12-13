@@ -875,6 +875,18 @@ function handle_callback_inner(array $cb): void
             }
             return;
         }
+        if ($how === 'custom' && product_panel_is_rebecca($product)) {
+            /* پنل ربکا نام کاربری دلخواه ندارد؛ اگر دکمهٔ قدیمی زده شد،
+               رندوم ساخته می‌شود و همان لحظه سفارش شروع می‌شود. */
+            Tg::answer($cbId, '🎲 برای پنل ربکا نام کاربری رندوم ساخته شد');
+            $name = random_panel_username();
+            if ($mode === 'trial') {
+                start_trial_order($uid, $chatId, $messageId, $productId, $name);
+            } else {
+                start_panel_order($uid, $chatId, $messageId, $productId, $name, $unlimitedUsers);
+            }
+            return;
+        }
         if ($how === 'custom') {
             State::set($uid, 'panel_username', [
                 'mode' => $mode, 'product' => $productId, 'unlimited_users' => $unlimitedUsers,
@@ -1088,12 +1100,13 @@ function handle_callback_inner(array $cb): void
             }
             if ($productId > 0) {
                 [$roleOk, $roleWhy] = product_set_role($productId, $roleId, $panelId);
-                Tg::answer($cbId, $roleOk ? '✅ نقش تنظیم شد' : 'نقش قابل انتخاب نیست', !$roleOk);
                 if (!$roleOk) {
-                    Tg::send($chatId, '❌ ' . $roleWhy);
+                    /* یک پیام، یک توضیح — نه توست + پیام تکراری */
+                    Tg::answer($cbId, '❌ ' . strip_tags($roleWhy), true);
                     screen_roles($chatId, $messageId, $panelId, $productId);
                     return;
                 }
+                Tg::answer($cbId, '✅ نقش تنظیم شد');
                 screen_product_admin($chatId, $messageId, $productId);
                 return;
             }
@@ -2025,8 +2038,91 @@ function handle_callback_inner(array $cb): void
             screen_backup($chatId, $messageId);
             return;
         case 'panel':
+            if (($parts[2] ?? '') === 'new') {
+                Tg::show($chatId, $messageId,
+                    "🔌 <b>افزودن پنل</b>\n\n"
+                    . 'پنل تو کدام است؟' . "\n"
+                    . '· <b>پاسارگارد</b> — اتصال با کلید API' . "\n"
+                    . '· <b>ربکا</b> — اتصال با یوزرنیم و رمز ادمین' . "\n\n"
+                    . '<i>هر پنلی که خودت داری را همین‌جا اضافه کن؛ ربات به هیچ پنلی از پیش وصل نیست.</i>',
+                    [[btn('🔑 پاسارگارد (API Key)', 'ad:pg:new', null, 'success')],
+                     [btn('🟣 ربکا (یوزرنیم/رمز)', 'ad:rb:new', null, 'primary')],
+                     [btn('« پنل‌ها', 'ad:panel', null, 'danger')]]);
+                return;
+            }
             screen_pg_panels($chatId, $messageId);
             return;
+        case 'rb':
+            rb_route($chatId, $messageId, $parts);
+            return;
+        case 'rbl': {
+            $what = (string) ($parts[2] ?? '');
+            /* «پرسیدنِ» سقف سرعت/IP هم از داخل نقش می‌آید هم از ساخت محصول،
+               پس پیش از بررسی وضعیت ساخت محصول رسیدگی می‌شود. */
+            if ($what === 'ask') {
+                $scope = (string) ($parts[3] ?? '');
+                $askPanel = (int) ($parts[4] ?? 0);
+                $askRole = (int) ($parts[5] ?? 0);
+                $field = (string) ($parts[6] ?? '');
+                if (!in_array($field, ['speed', 'ip'], true)) {
+                    screen_rb_limits($chatId, $messageId);
+                    return;
+                }
+                if ($scope === 'role') {
+                    [, $draft] = rb_role_draft($uid, $askPanel, $askRole);
+                    wiz_start($uid, 'rb_limit_ask', rb_limit_ask_steps($field),
+                        ['scope' => 'role', 'panel_id' => $askPanel, 'role_id' => $askRole,
+                         'field' => $field, 'draft' => $draft]);
+                    return;
+                }
+                $draft = rb_limits_state($uid);
+                if ($draft === null) {
+                    Tg::show($chatId, $messageId, 'این مرحله منقضی شد؛ دوباره محصول را بسازید.',
+                        [[btn('📦 محصولات', 'ad:cats', null, 'danger')]]);
+                    return;
+                }
+                wiz_start($uid, 'rb_limit_ask', rb_limit_ask_steps($field),
+                    ['scope' => 'prod', 'panel_id' => 0, 'role_id' => 0,
+                     'field' => $field, 'draft' => $draft]);
+                return;
+            }
+            $d = rb_limits_state($uid);
+            if ($d === null) {
+                Tg::show($chatId, $messageId, 'این مرحله منقضی شد؛ دوباره محصول را بسازید.',
+                    [[btn('📦 محصولات', 'ad:cats', null, 'danger')]]);
+                return;
+            }
+            if ($what === 'ip' || $what === 'sp') {
+                $d[$what === 'ip' ? 'ip' : 'speed'] = max(0, (int) ($parts[3] ?? 0));
+                State::set($uid, 'rb_limits', $d);
+                screen_rb_limits($chatId, $messageId);
+                return;
+            }
+            if ($what === 'go') {
+                $mode = (string) ($d['mode'] ?? 'metered');
+                /* حجمی = فقط «به ازای مصرف» (قیمت هر گیگ)؛ ساعتی هیچ‌جای این
+                   مسیر پرسیده نمی‌شود. نامحدود = اجارهٔ ساعتی خودِ پنل +
+                   قیمت هر کاربرِ آنلاین. هر مرحله فقط به مدل خودش وصل است. */
+                $steps = $mode === 'unlimited'
+                    ? [step_def('hourly_price', "🏷 <b>قیمت ساعتی خودِ پنل</b> (اجارهٔ پنل، تومان در ساعت)\n"
+                            . 'این مبلغ بابت خودِ پنل است، جدا از قیمت هر کاربرِ آنلاین.' . "\n"
+                            . '<i>۰ = اجارهٔ ساعتی ندارد.</i>',
+                        'int', 0, '🏷 اجارهٔ ساعتی پنل'),
+                       step_def('per_user_price', "👤 <b>قیمت ساعتی هر کاربرِ آنلاین</b> (تومان در ساعت)\n"
+                            . 'فقط ساعت‌هایی که کاربر واقعاً آنلاین است حساب می‌شود.' . "\n"
+                            . '<i>۰ = بابت کاربر چیزی گرفته نمی‌شود.</i>',
+                        'int', 0, '👤 نرخ هر کاربر آنلاین')]
+                    : [step_def('per_gb_price', "💵 <b>قیمت هر گیگ مصرف</b> (تومان)\n"
+                            . 'کسر فقط به ازای مصرف واقعی همین پنل است؛ هر گیگ کامل یک بار.' . "\n"
+                            . '<i>این محصول قیمت ساعتی ندارد.</i>',
+                        'int', 5000, '💵 قیمت هر گیگ')];
+                State::clear($uid);
+                wiz_start($uid, 'prod_new_rb_price', $steps, ['draft' => $d]);
+                return;
+            }
+            screen_rb_limits($chatId, $messageId);
+            return;
+        }
         case 'pg':
             $what = $parts[2] ?? '';
             if ($what === 'new') {

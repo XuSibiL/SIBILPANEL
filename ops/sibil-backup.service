@@ -1,0 +1,9 @@
+[Unit]
+Description=SIBIL PANEL nightly backup (DB + code + env)
+After=sibil.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sibil-nightly-backup.sh
+Nice=10
+IOSchedulingClass=idle

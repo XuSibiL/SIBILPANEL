@@ -15,8 +15,29 @@ function roles_cache(int $panelId, bool $refresh = false): array
     if ($row === null) {
         return [];
     }
+    /* پنل ربکا نقشِ API ندارد؛ نقش‌هایش همان چیزی است که در ربات برای همین
+       پنل ساخته شده (جدول rb_roles). بدون این شاخه، صفحهٔ «🎭 نقش پنل» همیشه
+       خالی می‌ماند و محصول بدون نقش قابل تحویل نیست. */
+    if (panel_kind($row) === 'rebecca') {
+        $clean = [];
+        foreach (rb_roles_all($panelId) as $role) {
+            $rid = (int) ($role['id'] ?? 0);
+            if ($rid <= 0) {
+                continue;
+            }
+            $clean[] = [
+                'id' => $rid,
+                'name' => trim((string) ($role['name'] ?? '')) !== ''
+                    ? trim((string) $role['name']) : ('نقش ' . $rid),
+                'owner' => false,
+                'active' => true,
+            ];
+        }
+        set_put($key, json_encode($clean, JSON_UNESCAPED_UNICODE));
+        return $clean;
+    }
     try {
-        $client = new PgPanel($row);
+        $client = panel_client($row);
         $clean = roles_normalize($client->roles());
         /* حتی پاسخ خالی هم ذخیره می‌شود؛ نقش حذف‌شده از لیست قدیمی برنمی‌گردد. */
         set_put($key, json_encode($clean, JSON_UNESCAPED_UNICODE));
@@ -166,21 +187,30 @@ function screen_roles(int|string $chat, ?int $messageId, int $panelId, int $prod
             [[btn('« پنل‌ها', 'ad:panel', null, 'danger')]]);
         return;
     }
+    $isRebecca = panel_kind($panel) === 'rebecca';
     $roles = roles_cache($panelId);
     $text = '🎭 <b>نقش‌های ' . e((string) $panel['name']) . "</b>\n\n";
     if (!$roles) {
-        $text .= "نقش فعالی خوانده نشد.\n"
-            . '<i>ارتباط API و وضعیت نقش‌ها را روی پنل بررسی کنید.</i>';
-        Tg::show($chat, $messageId, $text, [
-            [btn('🔄 خواندن زنده از پنل', 'ad:role:' . $panelId . ':refresh:' . $productId,
+        $text .= $isRebecca
+            ? "هنوز برای این پنل ربکا نقشی ساخته نشده.\n"
+                . '<i>نقش‌های ربکا در «🗂 پنل‌های من → ربکا → 🎭 نقش‌های این پنل» ساخته می‌شوند؛ '
+                . 'بعد همین‌جا انتخابشان کن.</i>'
+            : "نقش فعالی خوانده نشد.\n"
+                . '<i>ارتباط API و وضعیت نقش‌ها را روی پنل بررسی کنید.</i>';
+        Tg::show($chat, $messageId, $text, $isRebecca
+            ? [[btn('🎭 ساخت/دیدن نقش‌های این پنل', 'ad:rb:roles:' . $panelId, null, 'success')],
+               [btn('🔄 خواندن دوباره', 'ad:role:' . $panelId . ':refresh:' . $productId)],
+               [btn('« بازگشت', $productId ? 'ad:prod:' . $productId : 'ad:pg:' . $panelId, null, 'danger')]]
+            : [[btn('🔄 خواندن زنده از پنل', 'ad:role:' . $panelId . ':refresh:' . $productId,
                 null, 'success')],
-            [btn('🧪 تست پنل', 'ad:pg:' . $panelId . ':test')],
-            [btn('« بازگشت', $productId ? 'ad:prod:' . $productId : 'ad:pg:' . $panelId, null, 'danger')],
-        ]);
+               [btn('🧪 تست پنل', 'ad:pg:' . $panelId . ':test')],
+               [btn('« بازگشت', $productId ? 'ad:prod:' . $productId : 'ad:pg:' . $panelId, null, 'danger')]]);
         return;
     }
     $text .= 'تعداد نقش‌های فعال: <b>' . fa_digits(count($roles)) . "</b>\n"
-        . 'فهرست مستقیماً از API پنل خوانده شده است.';
+        . ($isRebecca
+            ? 'فهرست، نقش‌های ساخته‌شده در ربات برای همین پنل ربکاست.'
+            : 'فهرست مستقیماً از API پنل خوانده شده است.');
     if ($productId > 0) {
         $current = (int) (product_get($productId)['role_id'] ?? 0);
         $text .= "\n\nنقش فعلی این محصول: " . role_title($panelId, $current);

@@ -817,7 +817,7 @@ final class PgPanel
 
     /**
      * آمار سیستم پنل: نسخه، RAM سرور، CPU و تعداد کاربران.
-     * PasarGuard/Marzban: GET /api/system — اگر نبود، خروجی خالی برمی‌گردد.
+     * PasarGuard: GET /api/system — اگر نبود، خروجی خالی برمی‌گردد.
      */
     public function system_info(): array
     {
@@ -857,11 +857,13 @@ function panel_test(array $row): array
 {
     $started = microtime(true);
     try {
-        $client = new PgPanel($row);
+        $client = panel_client($row);
         $me = $client->me();
         $who = (string) ($me['username'] ?? ($row['username'] ?? ''));
         $lines = ['اتصال برقرار شد — ادمین «' . $who . '»'];
-        $lines[] = 'روش اتصال: 🔑 API Key';
+        $lines[] = 'روش اتصال: 🔑 API Key'
+            . (panel_kind($row) === 'rebecca' && $client->auth_mode() !== 'api_key'
+                ? ' (حالت قدیمی یوزرنیم/رمز)' : '');
         try {
             $roles = $client->roles();
             $lines[] = 'نقش‌ها: ' . count($roles) . ' عدد';
@@ -875,6 +877,23 @@ function panel_test(array $row): array
             $lines[] = 'گروه‌ها: ' . count($groups) . ' عدد';
         } catch (Throwable $ex) {
             $lines[] = 'گروه‌ها خوانده نشد';
+        }
+        /* ربکا API «کاربر آنلاین» ندارد؛ برایش سرویس‌های پنل را نشان می‌دهیم
+           تا همان لحظهٔ ورود معلوم شود اتصال واقعاً کار می‌کند. */
+        if (panel_kind($row) === 'rebecca') {
+            try {
+                $svc = $client->services();
+                $lines[] = 'سرویس‌های پنل: ' . fa_digits(count($svc)) . ' عدد';
+            } catch (Throwable $ex) {
+                $lines[] = 'سرویس‌ها خوانده نشد: ' . mb_substr($ex->getMessage(), 0, 60);
+            }
+            $ms0 = (int) round((microtime(true) - $started) * 1000);
+            $lines[] = 'زمان پاسخ: ' . fa_digits($ms0) . ' میلی‌ثانیه';
+            if (!empty($row['id'])) {
+                DB::exec('UPDATE pg_panels SET last_ok_at=?, last_error=NULL WHERE id=?',
+                    [now_ts(), (int) $row['id']]);
+            }
+            return [true, implode("\n", $lines)];
         }
         /* این probe فقط خواندنی است و روشن می‌کند آیا همین API key واقعاً می‌تواند
            کاربران هر پنل را ببیند و اتصال زندهٔ node را بخواند یا نه. */

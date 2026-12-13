@@ -18,6 +18,7 @@ return [
     'services/66-support-replies.php',
     'services/70-domain.php',
     'services/80-pasarguard.php',
+    'services/81-rebecca.php',
     'services/85-update.php',
     'screens/90-user-screens.php',
     'screens/91-help.php',
@@ -44,5 +45,6 @@ return [
     'screens/190-pay-admin.php',
     'screens/200-roles.php',
     'screens/210-users.php',
+    'screens/211-rebecca.php',
     'core/900-runtime.php',
 ];

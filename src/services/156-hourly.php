@@ -106,16 +106,12 @@ function hourly_row_is_online(array $user, int $at): bool
     if ($connections > 0) {
         return true;
     }
-    $onlineAt = $user['online_at'] ?? $user['last_online'] ?? null;
-    if ($onlineAt === null || $onlineAt === '') {
-        return false;
+    if (array_key_exists('is_online', $user) && !empty($user['is_online'])) {
+        return true;                    // فیلد رسمی «الان آنلاین است»
     }
-    $ts = is_numeric($onlineAt) ? (int) $onlineAt : (int) strtotime((string) $onlineAt);
+    $ts = panel_datetime_ts($user['online_at'] ?? ($user['last_online'] ?? null));
     if ($ts <= 0) {
         return false;
-    }
-    if ($ts > 100000000000) {          // میلی‌ثانیه
-        $ts = intdiv($ts, 1000);
     }
     return $at - $ts <= HOURLY_FRESH_SECONDS;
 }
@@ -151,18 +147,27 @@ function hourly_scan_panel(array $panel, ?int $at = null, ?callable $fetchOnline
     }
     if ($adminUsername === '' && (int) ($panel['panel_admin_id'] ?? 0) > 0) {
         try {
-            $adminUsername = (new PgPanel($pgRow))->admin_username_by_id((int) $panel['panel_admin_id']);
+            $adminUsername = (panel_client($pgRow))->admin_username_by_id((int) $panel['panel_admin_id']);
         } catch (Throwable $ex) {
             $out['error'] = 'admin username unknown';
             return $out;
         }
     }
     $window = hourly_window_start($at);
+    /* زمانِ مرجع برای سنجش تازگی، ساعتِ خودِ پنل است؛ ربکا زمان را بدون
+       تایم‌زون می‌دهد و اختلاف ساعت سرور با پنل نباید «آنلاین» را آفلاین کند. */
+    $clockAt = $at;
     try {
+        $client = panel_client($pgRow);
+        if ($client instanceof RbPanel) {
+            $panelNow = $client->panel_now_ts();
+            if ($panelNow !== null && $panelNow > 0) {
+                $clockAt = $panelNow;
+            }
+        }
         if ($fetchOnline !== null) {
             $users = $fetchOnline($adminUsername);
         } else {
-            $client = new PgPanel($pgRow);
             $users = $client->online_users_of($adminUsername);
         }
     } catch (Throwable $ex) {
@@ -172,7 +177,7 @@ function hourly_scan_panel(array $panel, ?int $at = null, ?callable $fetchOnline
     $out['users'] = count($users);
     foreach ($users as $user) {
         $clientId = (int) ($user['id'] ?? 0);
-        if ($clientId <= 0 || !hourly_row_is_online($user, $at)) {
+        if ($clientId <= 0 || !hourly_row_is_online($user, $clockAt)) {
             continue;
         }
         $out['seen']++;
@@ -282,7 +287,7 @@ function hourly_close_window(array $panel, int $window, ?int $at = null,
     $adminUsername = trim((string) ($panel['panel_username'] ?? ''));
     if ($adminUsername === '') {
         try {
-            $adminUsername = (new PgPanel($pgRow))->admin_username_by_id((int) ($panel['panel_admin_id'] ?? 0));
+            $adminUsername = (panel_client($pgRow))->admin_username_by_id((int) ($panel['panel_admin_id'] ?? 0));
         } catch (Throwable $ex) {
             return array_merge($out, ['state' => 'error', 'error' => 'admin username unknown']);
         }
@@ -293,7 +298,7 @@ function hourly_close_window(array $panel, int $window, ?int $at = null,
         if ($fetchUsers !== null) {
             $users = $fetchUsers($adminUsername);
         } else {
-            $client = new PgPanel($pgRow);
+            $client = panel_client($pgRow);
             $users = $client->users_of_all($adminUsername);
         }
     } catch (Throwable $ex) {
@@ -495,7 +500,7 @@ function hourly_reactivate_scan(array $panel, ?int $at = null,
         return $out;
     }
     try {
-        $client = new PgPanel($pgRow);
+        $client = panel_client($pgRow);
         foreach ($back as $clientId => $username) {
             $connections = $isOnline !== null
                 ? (int) $isOnline($clientId)

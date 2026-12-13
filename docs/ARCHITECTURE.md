@@ -32,7 +32,7 @@ Telegram ──callback──────▶ src/handlers/130-router-callbacks.p
 | `src/services/50-telegram.php` | کلاینت Bot API برای ارسال، ویرایش، عکس، موضوع انجمن و وب‌هوک |
 | `src/core/60-state.php` | حالت گفت‌وگو و پشتهٔ ناوبری |
 | `src/services/70-domain.php` | کاربر، کیف پول، سفارش، محصول و اسلات |
-| `src/services/80-pasarguard.php` | کلاینت PasarGuard/Marzban برای مدیر، کاربر و HWID |
+| `src/services/80-pasarguard.php` | کلاینت PasarGuard و Rebecca برای مدیر، کاربر و HWID |
 | `src/screens/90-user-screens.php` | صفحه‌های کاربر |
 | `src/services/100-payments-delivery.php` | تسویه، تحویل و ساخت پنل |
 | `src/handlers/110-receipts.php` | بررسی رسید کارت‌به‌کارت |

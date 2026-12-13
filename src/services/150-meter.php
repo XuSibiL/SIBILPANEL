@@ -26,7 +26,7 @@ function panel_usage_bytes(array $panelRow, int $adminId, string $username = '')
         /* ردیف قدیمی بدون نام کاربری پنل: نام ادمین از خود پنل و دقیقاً با
            همان شناسه پیدا می‌شود تا مصرفش از قلم نیفتد (هرگز آمار کل پنل). */
         try {
-            $resolver = new PgPanel($panelRow);
+            $resolver = panel_client($panelRow);
             $username = $resolver->admin_username_by_id($adminId);
             log_line('info', 'sold panel username repaired from panel',
                 ['pg_panel' => (int) ($panelRow['id'] ?? 0), 'admin_id' => $adminId]);
@@ -41,7 +41,7 @@ function panel_usage_bytes(array $panelRow, int $adminId, string $username = '')
         return null;   // لینک پنل قطع است؛ تلاش بعدی بعد از دورهٔ خنک‌شدن
     }
     try {
-        $client = new PgPanel($panelRow);
+        $client = panel_client($panelRow);
         $data = $client->usage($adminId, $username);
     } catch (Throwable $ex) {
         log_line('warning', 'usage fetch failed: ' . $ex->getMessage(),
@@ -87,7 +87,7 @@ function panel_usage_bytes(array $panelRow, int $adminId, string $username = '')
  * جمع مصرف همهٔ کاربران یک ادمین (صفحه‌به‌صفحه، با هر تعداد کاربر).
  * خروجی null یعنی فهرست قابل اعتماد خوانده نشد.
  */
-function panel_users_traffic_sum(PgPanel $client, string $username, bool $bestEffort = false): ?array
+function panel_users_traffic_sum(PgPanel|RbPanel $client, string $username, bool $bestEffort = false): ?array
 {
     try {
         $rows = $client->users_of_all($username);
@@ -265,6 +265,14 @@ function panel_charge_once_inner(array $panel, int $usedBytes, bool $hourlyEnabl
         return $out;   // پنل تست و پنل نامحدود هیچ صورتحساب محلی ندارند
     }
     $panel = panel_sync_prices($panel);
+    /* پنل حجمیِ ربکا فقط «به ازای مصرف» است: اگر روی محصول/پنل عدد ساعتیِ
+       قدیمی مانده باشد، هرگز کسر ساعتی انجام نمی‌شود. */
+    if ($hourlyEnabled) {
+        $pgRowForKind = panel_pg_row($panel);
+        if ($pgRowForKind !== null && panel_kind($pgRowForKind) === 'rebecca') {
+            $hourlyEnabled = false;
+        }
+    }
     $amounts = panel_meter_amounts($panel, $usedBytes, $hourlyEnabled, $perGbEnabled);
     $charge = $amounts['gb_cost'] + $amounts['hours_cost'];
     $note = [];
@@ -419,7 +427,7 @@ function unlimited_online_sample_panel(array $panel, ?int $at = null): array
     if ($panelId <= 0 || $adminUsername === '' || $pgRow === null) {
         throw new PanelError('live billing panel mapping is incomplete');
     }
-    $client = new PgPanel($pgRow);
+    $client = panel_client($pgRow);
     $users = $client->users_of_all($adminUsername);
     $observations = [];
     foreach ($users as $user) {
@@ -851,7 +859,7 @@ function delete_trial_panel(array $panel, string $reason = 'پایان زمان 
         ? DB::one('SELECT * FROM pg_panels WHERE id=?', [(int) $panel['pg_panel_id']]) : null;
     if ($panelRow !== null) {
         try {
-            (new PgPanel($panelRow))->delete_admin_with_users($username);
+            (panel_client($panelRow))->delete_admin_with_users($username);
         } catch (Throwable $ex) {
             $message = $ex->getMessage();
             // 404 یعنی از قبل نیست — برای ما یعنی کار تمام است
@@ -1109,7 +1117,7 @@ function device_owner_report_text(string $configUser, int $devices, int $maxDevi
 }
 
 /** بررسی دوبارهٔ یک کانفیگ از API پیش از هر اکشن (جلوگیری از مسدودی کاذب) */
-function device_recheck(PgPanel $client, string $username, int $maxDevices): array
+function device_recheck(PgPanel|RbPanel $client, string $username, int $maxDevices): array
 {
     try {
         $fresh = $client->user_info($username);
@@ -1155,7 +1163,7 @@ function device_guard_unban(bool $verbose = false): int
             $pgRow = panel_pg_row($panelForRestriction);
             if ($pgRow !== null) {
                 try {
-                    (new PgPanel($pgRow))->set_user_status((string) $row['username'], 'active');
+                    (panel_client($pgRow))->set_user_status((string) $row['username'], 'active');
                 } catch (Throwable $ex) {
                     log_line('warning', 'unlimited device release failed: ' . $ex->getMessage());
                     continue;
@@ -1179,7 +1187,7 @@ function device_guard_unban(bool $verbose = false): int
             if ($pgRow !== null) {
                 try {
                     /* فقط همین username روی پنل فعال می‌شود */
-                    (new PgPanel($pgRow))->set_user_status((string) $row['username'], 'active');
+                    (panel_client($pgRow))->set_user_status((string) $row['username'], 'active');
                 } catch (Throwable $ex) {
                     /* پنل در دسترس نیست: ردیف می‌ماند و دقیقهٔ بعد دوباره تلاش می‌شود */
                     log_line('warning', 'device unban failed: ' . $ex->getMessage());
@@ -1249,7 +1257,7 @@ function device_guard_detect(bool $verbose = false): array
         if ($pgRow === null) {
             continue;
         }
-        $client = new PgPanel($pgRow);
+        $client = panel_client($pgRow);
         try {
             /* GET /api/users?admin=… — فقط خواندن */
             $users = $client->users_of($panelUsername, 500);
@@ -1386,7 +1394,7 @@ function panel_api_status(array $panelRow, int $adminId, string $status, string 
     $old = $GLOBALS['wallet_status_timeout'] ?? null;
     $GLOBALS['wallet_status_timeout'] = 4;
     try {
-        (new PgPanel($panelRow))->set_status($username !== '' ? $username : $adminId, $status);
+        (panel_client($panelRow))->set_status($username !== '' ? $username : $adminId, $status);
         return true;
     } catch (Throwable $ex) {
         log_line('warning', 'set_status failed: ' . $ex->getMessage());

@@ -148,11 +148,14 @@ function console_menu_rows(?int $uid = null): array
     $rows = [
         [btn('📊 آمار و گزارشات', 'ad:stats'), btn('🧾 رسیدها و مالی', 'ad:finance')],
         [btn('👥 مدیریت کاربران', 'ad:users'), btn('📦 محصولات و دسته‌ها', 'ad:cats')],
-        [btn('🔌 پنل‌های پاسارگاد', 'ad:panel'), btn('🏢 پنل‌های فروخته‌شده', 'ad:panels')],
+        [btn('➕ افزودن پنل', 'ad:panel:new', null, 'success'), btn('🗂 پنل‌های من', 'ad:panel')],
         [btn('⚙️ تنظیمات ربات', 'ad:settings'), btn('💳 درگاه‌های پرداخت', 'ad:pay')],
-        [btn('🔍 جستجوی سفارشات', 'ad:find'), btn('📢 پیام همگانی', 'ad:broadcast')],
-        [btn('📢 قفل کانال اجباری', 'ad:fj'), btn('💾 بکاپ', 'ad:backup')],
+        [btn('🔍 جستجوی سفارشات', 'ad:find'), btn('🏢 پنل‌های فروخته‌شده', 'ad:panels')],
+        [btn('📢 پیام همگانی', 'ad:broadcast'), btn('📢 قفل کانال اجباری', 'ad:fj')],
     ];
+    /* v3.24.0 — «بکاپ» و «گزارشات» فقط یک دکمه دارند و آن هم داخل
+       «⚙️ تنظیمات ربات ← 🗄 بکاپ و گزارشات» است. هیچ منوی دیگری
+       دکمهٔ جداگانه برای این دو مورد ندارد. */
     /* فقط مالک اصلی می‌تواند به نقش‌ها دست بزند؛ هم‌مالک منوی کامل دارد اما
        هرگز نمی‌تواند مالک یا هم‌مالک دیگری را عزل کند. */
     if (admin_can_manage_roles($uid)) {
@@ -174,13 +177,12 @@ function group_kb(string $group): array
             [btn('📦 همهٔ محصولات', 'ad:products'), btn('🧩 اسلات‌ها', 'ad:slots')],
         ],
         'panels' => [
-            [btn('🔌 لیست پنل‌ها', 'ad:panel', null, 'success')],
+            [btn('🗂 پنل‌های من', 'ad:panel', null, 'success')],
             [btn('🏢 پنل‌های فروخته‌شده', 'ad:panels')],
         ],
         default => [
             [btn('💳 درگاه‌های پرداخت', 'ad:pay', null, 'success')],
             [btn('⚙️ تنظیمات', 'ad:settings'), btn('📢 پیام همگانی', 'ad:broadcast')],
-            [btn('📢 تنظیم گپ گزارشات', 'ad:report'), btn('💾 بکاپ', 'ad:backup')],
             [btn('❓ راهنما', 'ad:help')],
         ],
     };
@@ -489,7 +491,7 @@ function screen_category(int|string $chat, ?int $messageId, int $catId): void
             $text .= '   ⏱ ' . money((int) $product['hourly_price']) . ' /ساعت · 💵 '
                 . money((int) $product['per_gb_price']) . " /گیگ\n"
                 . '   👤 ' . fa_digits((int) $product['max_users']) . ' کاربر · 📱 '
-                . fa_digits((int) $product['device_limit']) . ' دستگاه · 📦 ' . $cap
+                . limit_text((int) $product['device_limit']) . ' · 📦 ' . $cap
                 . ' · ⏳ ' . fa_digits((int) $product['days']) . " روز\n\n";
         }
         $rows[] = [btn($product['emoji'] . ' ' . $product['name'], 'ad:prod:' . $product['id'],
@@ -542,7 +544,7 @@ function screen_product_admin(int|string $chat, ?int $messageId, int $productId)
                 ? ('💰 حداقل موجودی کیف پول برای خرید: <b>'
                     . money(max(0, (int) ($product['min_balance'] ?? 0))) . "</b>\n")
                 : '')
-            . '📱 دستگاهِ نمایش محصول: ' . fa_digits((int) ($product['device_limit'] ?? 0)) . "\n"
+            . '📱 دستگاهِ نمایش محصول: ' . limit_text((int) ($product['device_limit'] ?? 0)) . "\n"
             . '🎭 نقش پنل: '
             . role_title((int) $product['panel_id'], (int) $product['role_id']) . "\n\n"
             . UNLIMITED_ROLE_GUIDE;
@@ -568,21 +570,26 @@ function screen_product_admin(int|string $chat, ?int $messageId, int $productId)
     }
     $cap = (float) $product['data_cap_gb'] > 0
         ? fa_digits((float) $product['data_cap_gb']) . ' گیگ' : 'نامحدود';
+    /* پنل ربکا با فروش حجمی فقط «به ازای مصرف» است؛ قیمت ساعتی روی آن
+       بی‌معناست و نباید نه پرسیده شود نه نمایش داده شود. */
+    $rbMetered = $panel !== null && panel_kind($panel) === 'rebecca';
     $text = $base
-        . '⏱ اجارهٔ ساعتی: <b>' . money((int) $product['hourly_price']) . "</b>\n"
+        . ($rbMetered
+            ? '⏱ قیمت ساعتی: <b>ندارد</b> (فقط به ازای مصرف)' . "\n"
+            : '⏱ اجارهٔ ساعتی: <b>' . money((int) $product['hourly_price']) . "</b>\n")
         . '💵 قیمت هر گیگ: <b>' . money((int) $product['per_gb_price']) . "</b>\n"
         . '💰 حداقل موجودی: ' . money((int) $product['min_balance']) . "\n"
         . '💳 پیش‌پرداخت اولیه: ' . ((int) ($product['prepaid_amount'] ?? 0) > 0
             ? money((int) $product['prepaid_amount']) : 'ندارد') . "\n"
         . '👤 سقف کاربر: ' . fa_digits((int) $product['max_users']) . ' · 📱 دستگاه: '
-        . fa_digits((int) $product['device_limit']) . "\n"
+        . limit_text((int) $product['device_limit']) . "\n"
         . '⏳ اعتبار: ' . fa_digits((int) $product['days']) . ' روز · 📦 حجم: ' . $cap . "\n"
         . '🎭 نقش پنل: '
         . role_title((int) $product['panel_id'], (int) $product['role_id']) . "\n"
         . '🏷 پیشوند: <code>' . e($product['panel_prefix']) . '</code>';
     $rows = [
-        [btn('⏱ قیمت ساعتی', "ad:pf:$productId:hourly"),
-         btn('💵 قیمت گیگی', "ad:pf:$productId:pergb")],
+        ...($rbMetered ? [] : [[btn('⏱ قیمت ساعتی', "ad:pf:$productId:hourly")]]),
+        [btn('💵 قیمت گیگی', "ad:pf:$productId:pergb")],
         [btn('👤 سقف کاربر', "ad:pf:$productId:users"),
          btn('📱 دستگاه', "ad:pf:$productId:devices")],
         [btn('➕ بلاک کاربر', "ad:pf:$productId:block"),
@@ -633,22 +640,22 @@ function screen_pg_panels(int|string $chat, ?int $messageId): void
         $rows = [[btn('« مدیریت', 'ad:home', null, 'danger')]];
         $hint = 'هنوز هیچ پنلی وصل نیست.';
         if ($canFull) {
-            $rows = [[btn('➕ افزودن پنل', 'ad:pg:new', null, 'success')],
+            $rows = [[btn('➕ افزودن پنل', 'ad:panel:new', null, 'success')],
                 [btn('⚙️ تنظیمات اتصال', 'ad:setg:paneltest')],
                 [btn('« مدیریت', 'ad:home', null, 'danger')]];
-            $hint .= "\nبا «➕ افزودن پنل» نام، آدرس و <b>کلید API</b> پنل را بدهید.";
+            $hint .= "\nبا «➕ افزودن پنل» نوع پنل را انتخاب و آدرسش را بدهید.";
         } else {
-            $hint .= "\n<i>افزودن پنل و کلید API فقط برای مالک یا هم‌مالک مجاز است.</i>";
+            $hint .= "\n<i>افزودن پنل فقط برای مالک یا هم‌مالک مجاز است.</i>";
         }
-        Tg::show($chat, $messageId, "🔌 <b>پنل‌های پاسارگارد</b>\n\n" . $hint, $rows);
+        Tg::show($chat, $messageId, "🔌 <b>پنل‌های من</b>\n\n" . $hint, $rows);
         return;
     }
-    $text = "🔌 <b>پنل‌های پاسارگارد</b>\n" . SEP . "\n"
+    $text = "🔌 <b>پنل‌های من</b>\n" . SEP . "\n"
         . 'هر پنل یک داشبورد اختصاصی دارد: آمار زنده، سرور، فروش و کنترل دستگاه.' . "\n"
         . SEP . "\n\n";
     /* تست اتصال دستی حذف شد؛ اتصال هر پنل همان لحظهٔ ورود به داشبورد
        خودکار بررسی می‌شود */
-    $rows = $canFull ? [[btn('➕ افزودن پنل', 'ad:pg:new', null, 'success')]] : [];
+    $rows = [];
     foreach ($panels as $panel) {
         $flags = [];
         if ((int) $panel['is_default'] === 1) {
@@ -657,17 +664,19 @@ function screen_pg_panels(int|string $chat, ?int $messageId): void
         if ((int) $panel['active'] !== 1) {
             $flags[] = 'خاموش 🔴';
         }
+        $isRb = panel_kind($panel) === 'rebecca';
         $text .= '· <b>' . e((string) $panel['name']) . '</b>'
             . ($flags ? ' (' . implode(' · ', $flags) . ')' : '') . "\n"
             . '   <code>' . e(normalize_panel_url((string) $panel['url'])) . '</code>' . "\n"
-            . '   اتصال: 🔑 API Key' . (trim((string) ($panel['api_key'] ?? '')) === ''
+            . '   اتصال: ' . ($isRb && trim((string) ($panel['api_key'] ?? '')) === ''
+                ? '👤 یوزرنیم و رمز' : '🔑 API Key')
+            . (trim((string) ($panel['api_key'] ?? '')) === ''
+                && ($isRb ? trim((string) ($panel['username'] ?? '')) === '' : true)
                 ? ' — <i>کلید ثبت نشده</i>' : '')
             . ((int) $panel['last_ok_at'] ? '' : ' — <i>بدون تست موفق</i>') . "\n\n";
         $rows[] = [btn(((int) $panel['is_default'] === 1 ? '⭐ ' : '') . $panel['name'],
-            'ad:pg:' . $panel['id'], null, (int) $panel['active'] === 1 ? 'primary' : 'danger')];
-    }
-    if ($canFull) {
-        $rows[] = [btn('⚙️ تنظیمات اتصال', 'ad:setg:paneltest')];
+            ($isRb ? 'ad:rb:' : 'ad:pg:') . $panel['id'],
+            null, (int) $panel['active'] === 1 ? 'primary' : 'danger')];
     }
     $rows[] = [btn('« مدیریت', 'ad:home', null, 'danger')];
     Tg::show($chat, $messageId, $text . 'روی هر پنل بزنید تا داشبوردش باز شود.', $rows);
@@ -682,7 +691,7 @@ function pg_panel_dashboard_data(array $panel): array
     $out = ['online' => false, 'users' => 0, 'active_users' => 0, 'version' => '',
             'mem_total' => 0, 'mem_used' => 0, 'devices' => 0, 'error' => ''];
     try {
-        $client = new PgPanel($panel);
+        $client = panel_client($panel);
         /* داشبورد خودِ پنل: آمار همان حساب کلید API ملاک است. برای ادمینی که
            نام کاربری‌اش ثبت نشده یا در فهرست پیدا نشد، آمار کل پنل درست‌ترین
            جواب است؛ مصرف کاربران فروخته‌شده هرگز از این مسیر خوانده نمی‌شود. */
@@ -744,6 +753,18 @@ function pg_size(int $bytes): string
  */
 function screen_pg_panel(int|string $chat, ?int $messageId, int $panelId): void
 {
+    /* صفحه‌های تعاملی با تایم‌اوت کوتاه حرف می‌زنند تا ربات پشت یک پنلِ
+       کند گیر نکند (پولر تک‌پردازشی است و هر ثانیه یعنی معطلی همه). */
+    $GLOBALS['wallet_status_timeout'] = 8;
+    try {
+        screen_pg_panel_body($chat, $messageId, $panelId);
+    } finally {
+        unset($GLOBALS['wallet_status_timeout']);
+    }
+}
+
+function screen_pg_panel_body(int|string $chat, ?int $messageId, int $panelId): void
+{
     $canFull = admin_can(console_actor_id(), 'full');
     $panel = DB::one('SELECT * FROM pg_panels WHERE id=?', [$panelId]);
     if ($panel === null) {
@@ -774,8 +795,15 @@ function screen_pg_panel(int|string $chat, ?int $messageId, int $panelId): void
         . SEP . "\n";
     if (!$live['online']) {
         $text = $head
-            . '⚠️ خطا در برقراری ارتباط با پنل پاسارگاد (سرور در دسترس نیست یا اطلاعات '
-            . 'لاگین نامعتبر است).' . "\n\n"
+            . (str_contains((string) $live['error'], '401')
+                ? '🔑 <b>کلید API این پنل پذیرفته نشد (401)</b>' . "\n"
+                    . 'کلید منقضی یا باطل شده؛ از پنل پاسارگارد یک کلید تازه بگیر و '
+                    . 'با «✏️ ویرایش/کلید» جایگزین کن.' . "\n\n"
+                : (str_contains(mb_strtolower((string) $live['error']), 'timed out')
+                    ? '⏳ <b>پنل جواب نداد (تایم‌اوت)</b>' . "\n"
+                        . 'آدرس/تانل پنل را بررسی کن.' . "\n\n"
+                    : '⚠️ خطا در برقراری ارتباط با پنل پاسارگارد (سرور در دسترس نیست یا '
+                        . 'اطلاعات لاگین نامعتبر است).' . "\n\n"))
             . ($live['error'] !== '' ? 'جزئیات خطا: <code>'
                 . e(mb_substr(ops_log_safe_line((string) $live['error']), 0, 160)) . "</code>\n\n" : '')
             . '📡 وضعیت اتصال: قطع ❌' . "\n"
@@ -829,7 +857,7 @@ function screen_pg_panel(int|string $chat, ?int $messageId, int $panelId): void
         $rows[] = [btn('✏️ ویرایش نام / آدرس', 'ad:pg:' . $panelId . ':edit'),
             btn('🔑 تغییر کلید API', 'ad:pg:' . $panelId . ':key', null, 'success')];
         $rows[] = [btn('🌐 مسیر ورود مشتری', 'ad:pg:' . $panelId . ':loginpath')];
-        $rows[] = [btn('🗂 دسته', 'ad:pg:' . $panelId . ':cat')];
+        $rows[] = [btn('« بازگشت', 'ad:panel', null, 'danger')];
         $rows[] = [btn('⭐ پیش‌فرض', 'ad:pg:' . $panelId . ':default'),
             btn((int) $panel['active'] === 1 ? '🔴 خاموش کنید' : '🟢 روشن کنید',
                 'ad:pg:' . $panelId . ':toggle', null, 'danger')];

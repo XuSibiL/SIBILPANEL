@@ -293,8 +293,16 @@ final class Tg
         if ($kb !== null) {
             $params['reply_markup'] = ['inline_keyboard' => $kb];
         }
+        if ($kb !== null && empty($GLOBALS['panel_kb_locked'])) {
+            /* v3.24.0 — دکمه‌های صفحهٔ قبلی پیش از آمدن صفحهٔ تازه برداشته شوند. */
+            ui_screen_retire($chat);
+        }
         $result = self::call('sendMessage', $params);
-        return (int) ($result['result']['message_id'] ?? 0);
+        $sentId = (int) ($result['result']['message_id'] ?? 0);
+        if ($kb !== null && $sentId > 0) {
+            ui_screen_note($chat, $sentId);
+        }
+        return $sentId;
     }
 
     public static function edit(int|string $chat, int $messageId, string $text, ?array $kb = null): void
@@ -334,6 +342,7 @@ final class Tg
             ]);
             if ($result !== null && (($result['ok'] ?? false) === true
                     || str_contains((string) ($result['description'] ?? ''), 'not modified'))) {
+                ui_screen_note($chat, (int) $messageId);
                 return;
             }
         }
@@ -516,17 +525,20 @@ final class Tg
     {
         $params = ['chat_id' => $chat, 'text' => $text, 'parse_mode' => 'HTML',
                    'disable_web_page_preview' => true, 'reply_markup' => $replyMarkup];
+        if (empty($GLOBALS['panel_kb_locked'])) {
+            ui_screen_retire($chat);
+        }
         $result = self::call('sendMessage', $params);
         return (int) ($result['result']['message_id'] ?? 0);
     }
 
     /**
      * پیام «rich» — دکمه‌ها داخل خود پیام (Bot API 10.3+, RichBlockButtons).
-     * خروجی true یعنی تلگرام قبول کرد؛ در هر خطایی false برمی‌گردد تا
-     * فراخواننده همان پیام معمولی را بفرستد.
+     * v3.24.0: خروجی شناسهٔ پیام است (۰ یعنی تلگرام قبول نکرد) تا لایهٔ UI
+     * بداند کدام پیام را باید «بازنشسته» کند؛ هر مقدار مثبت = موفق.
      */
     public static function rich(int|string $chat, ?int $messageId, array $richMessage,
-                                ?array $inlineRows = null): bool
+                                ?array $inlineRows = null): int
     {
         $params = ['chat_id' => $chat, 'rich_message' => $richMessage, 'parse_mode' => 'HTML',
                    'disable_web_page_preview' => true];
@@ -543,7 +555,7 @@ final class Tg
             $result = self::call('editMessageText', $edit);
             if ($result !== null && (($result['ok'] ?? false) === true
                     || str_contains((string) ($result['description'] ?? ''), 'not modified'))) {
-                return true;
+                return $messageId;
             }
             $first = false;
         }
@@ -551,7 +563,7 @@ final class Tg
         unset($send['parse_mode']);
         $result = self::call('sendRichMessage', $send);
         if ($result !== null && (($result['ok'] ?? false) === true)) {
-            return true;
+            return (int) ($result['result']['message_id'] ?? 0);
         }
         $description = (string) ($result['description'] ?? '');
         if ($first || $description !== '') {
@@ -563,7 +575,7 @@ final class Tg
                 set_put('ui_rich_buttons', '0');   // یک بار بس است؛ دیگر تلاش نمی‌کنیم
             }
         }
-        return false;
+        return 0;
     }
 
     /** سنجاق / لغو سنجاق پیام در چت کاربر */
@@ -1134,6 +1146,12 @@ function kb_ensure_back(?array $rows): ?array
        نیفتد. */
     $scope = kb_page_scope($rows);
     $backData = $scope === 'ad' ? 'nav:back:ad' : 'nav:back';
+
+    /* صفحه‌هایی که «بازگشت» را خودشان داخل پیام گذاشته‌اند (مثل نقش‌های ربکا)
+       دست‌نخورده می‌مانند تا هیچ دکمه‌ای حذف نشود. */
+    if (!empty($GLOBALS['kb_keep_back'])) {
+        return $rows;
+    }
 
     /* پنل مدیریت: پایین هر صفحه دقیقاً یک ردیف بازگشت با دو دکمه —
        یکی مستقیم به خانهٔ پنل مدیریت، یکی دقیقاً یک قدم عقب.

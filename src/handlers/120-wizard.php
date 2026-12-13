@@ -11,6 +11,17 @@ function wiz_start(int $uid, string $flow, array $steps, array $context = []): v
     wiz_render($uid, $state, $uid, null);
 }
 
+/**
+ * شروع ویزارد «بی‌صدا»: فقط state را می‌نشاند و هیچ پیامی نمی‌فرستد.
+ * برای جابه‌جایی میان دو ویزارد (مثل انتخاب پنل ربکا در ساخت محصول) لازم است،
+ * وگرنه یک پیام «گام ۱ از …» اضافی زیر صفحهٔ فعلی ظاهر می‌شود.
+ */
+function wiz_start_silent(int $uid, string $flow, array $steps, array $context = []): void
+{
+    State::set($uid, 'wiz', ['flow' => $flow, 'i' => 0, 'steps' => $steps,
+        'values' => [], 'ctx' => $context]);
+}
+
 function wiz_header(array $state): string
 {
     $i = (int) $state['i'];
@@ -39,7 +50,8 @@ function wiz_options(array $step, array $data): array
     if (is_string($spec) && $spec === 'panels') {
         $rows = [];
         foreach (DB::all('SELECT * FROM pg_panels WHERE active=1 ORDER BY is_default DESC, id') as $row) {
-            $rows[] = [btn('🔌 ' . (string) $row['name'], 'wiz:' . (int) $row['id'], null, 'success')];
+            $rows[] = [btn((panel_kind($row) === 'rebecca' ? '🟣 ' : '🔌 ') . (string) $row['name'],
+                'wiz:' . (int) $row['id'], null, 'success')];
         }
         if (!$rows) {
             $rows[] = [btn('➕ افزودن پنل پاسارگارد', 'ad:panel:new', null, 'danger')];
@@ -63,6 +75,14 @@ function wiz_options(array $step, array $data): array
                 null, 'danger')]];
         } else {
             $rows[] = [btn('🔄 به‌روزرسانی نقش‌های این پنل', 'wizrole:' . $panelId . ':refresh:0')];
+        }
+        return $rows;
+    }
+    if (is_string($spec) && $spec === 'rb_roles') {
+        $panelId = (int) ($data['ctx']['panel_id'] ?? 0);
+        $rows = $panelId > 0 ? rb_role_pick_rows($panelId) : [];
+        if (!$rows) {
+            return [[btn('🎭 نقشی موجود نیست — رفتن به پنل', 'ad:rb:roles:' . $panelId, null, 'danger')]];
         }
         return $rows;
     }
@@ -121,6 +141,30 @@ function wiz_pick(int $uid, mixed $value, int|string $chat, ?int $messageId): vo
             return;
         }
     }
+    /* انتخاب پنل در ساخت محصول: اگر پنل ربکا باشد، بقیهٔ گام‌ها فرق دارد
+       (نقش ربکا + IP + سرعت) و ادامهٔ ویزارد پاسارگارد معنا ندارد. */
+    if (($step['key'] ?? '') === 'panel_id'
+        && in_array((string) $data['flow'], ['prod_new', 'prod_new_unlimited'], true)) {
+        $chosen = DB::one('SELECT * FROM pg_panels WHERE id=?', [(int) $value]);
+        if ($chosen !== null && panel_kind($chosen) === 'rebecca') {
+            $mode = (string) $data['flow'] === 'prod_new_unlimited' ? 'unlimited' : 'metered';
+            $catId = (int) ($data['ctx']['cat_id'] ?? 0);
+            $carry = ['panel_id' => (int) $chosen['id'], 'cat_id' => $catId, 'mode' => $mode];
+            $steps = rb_product_steps($mode, $catId);
+            wiz_start_silent($uid, 'prod_new_rb_' . $mode, $steps, $carry);
+            $fresh = State::get($uid);
+            if ($fresh['state'] === 'wiz') {
+                $fresh['data']['values']['name'] = (string) ($data['values']['name'] ?? '');
+                $fresh['data']['values']['emoji'] = (string) ($data['values']['emoji'] ?? '');
+                /* نام و ایموجی قبلاً گرفته شده‌اند؛ مستقیم برو روی گام نقش. */
+                $fresh['data']['i'] = min(2, count($fresh['data']['steps']) - 1);
+                State::set($uid, 'wiz', $fresh['data']);
+                Tg::answer((string) $messageId, '🟣 پنل ربکا انتخاب شد — نقش این محصول را بزن');
+                wiz_render($uid, $fresh['data'], $chat, $messageId);
+            }
+            return;
+        }
+    }
     $data['values'][$step['key']] = $value;
     $data['i'] = $i + 1;
     if ($data['i'] < count($data['steps'])) {
@@ -150,7 +194,9 @@ function parse_step_value(array $step, string $raw): array
     return match ($step['kind']) {
         'int'   => to_int($raw) === null ? [false, null] : [true, to_int($raw)],
         'float' => to_float($raw) === null ? [false, null] : [true, to_float($raw)],
-        default => $raw === '' ? [false, null] : [true, mb_substr($raw, 0, 80)],
+        default => $raw === ''
+            ? (!empty($step['allow_empty']) ? [true, ''] : [false, null])
+            : [true, mb_substr($raw, 0, 80)],
     };
 }
 
@@ -369,6 +415,150 @@ function wiz_finish(int $uid, array $data): void
                 [btn('➕ محصول بعدی', 'ad:cat:' . $catId . ':new', null, 'success')],
                 [btn('« بازگشت به دسته', 'ad:cat:' . $catId, null, 'danger')],
             ]);
+            return;
+
+        case 'prod_new_rb_metered':
+        case 'prod_new_rb_unlimited': {
+            $mode = (string) $data['flow'] === 'prod_new_rb_unlimited' ? 'unlimited' : 'metered';
+            $panelId = (int) ($ctx['panel_id'] ?? 0);
+            $roleId = (int) ($values['role_id'] ?? 0);
+            $role = $roleId > 0 ? rb_role_get($roleId) : null;
+            if ($role === null || (int) $role['panel_id'] !== $panelId) {
+                Tg::send($uid, "❌ یک نقش از همین پنل ربکا انتخاب کنید؛ محصول ساخته نشد.",
+                    [[btn('🎭 نقش‌های این پنل', 'ad:rb:roles:' . $panelId, null, 'success')],
+                     [btn('📦 محصولات', 'ad:cats', null, 'danger')]]);
+                return;
+            }
+            /* IP/سرعت/سرویس از خودِ نقش خوانده می‌شود؛ مستقیم می‌رویم سراغ قیمت‌ها. */
+            $draft = [
+                'panel_id' => $panelId,
+                'cat_id' => (int) ($ctx['cat_id'] ?? 0),
+                'mode' => $mode,
+                'name' => trim((string) ($values['name'] ?? '')),
+                'emoji' => trim((string) ($values['emoji'] ?? '')),
+                'role_id' => $roleId,
+                'ip' => max(0, (int) ($role['ip_limit'] ?? 0)),
+                'speed' => max(0, (int) ($role['speed_limit'] ?? 0)),
+            ];
+            $priceSteps = $mode === 'unlimited'
+                ? [step_def('hourly_price', "🏷 <b>قیمت ساعتی خودِ پنل</b> (اجارهٔ پنل، تومان در ساعت)\n"
+                        . '<i>۰ = اجارهٔ ساعتی ندارد.</i>', 'int', 0, '🏷 اجارهٔ ساعتی پنل'),
+                   step_def('per_user_price', "👤 <b>قیمت ساعتی هر کاربرِ آنلاین</b> (تومان در ساعت)\n"
+                        . '<i>۰ = بابت کاربر چیزی گرفته نمی‌شود.</i>', 'int', 0, '👤 نرخ هر کاربر آنلاین')]
+                : [step_def('per_gb_price', "💵 <b>قیمت هر گیگ مصرف</b> (تومان)\n"
+                        . '<i>کسر فقط به ازای مصرف واقعی؛ هر گیگ کامل یک بار.</i>',
+                    'int', 5000, '💵 قیمت هر گیگ')];
+            wiz_start($uid, 'prod_new_rb_price', $priceSteps, ['draft' => $draft]);
+            return;
+        }
+
+        case 'prod_new_rb_price': {
+            $d = (array) ($ctx['draft'] ?? []);
+            rb_product_create($uid, $d, $values);
+            return;
+        }
+
+        case 'rb_panel':
+            panel_save_rebecca($uid,
+                (string) ($values['name'] ?? ''),
+                (string) ($values['url'] ?? ''),
+                (string) ($values['api_key'] ?? ''),
+                (string) ($values['dashboard_path'] ?? '/dashboard/'));
+            return;
+
+        case 'rb_key':
+            $panelId = (int) ($ctx['panel_id'] ?? 0);
+            if ($panelId > 0 && trim((string) ($values['api_key'] ?? '')) !== '') {
+                DB::exec('UPDATE pg_panels SET api_key=? WHERE id=?',
+                    [trim((string) $values['api_key']), $panelId]);
+                $row = DB::one('SELECT * FROM pg_panels WHERE id=?', [$panelId]);
+                [$okCred, $noteCred] = $row ? panel_test($row) : [false, 'پنل پیدا نشد'];
+                Tg::send($uid, ($okCred ? '✅ ' : '❌ ')
+                    . e(mb_substr(str_replace("\n", ' · ', $noteCred), 0, 200)));
+            }
+            screen_rb_panel($uid, null, $panelId);
+            return;
+
+        case 'rb_path':
+            $panelId = (int) ($ctx['panel_id'] ?? 0);
+            $path = panel_dashboard_path_normalize((string) ($values['dashboard_path'] ?? '')) ?? '/dashboard/';
+            if ($panelId > 0) {
+                DB::exec('UPDATE pg_panels SET dashboard_path=? WHERE id=?', [$path, $panelId]);
+            }
+            screen_rb_panel($uid, null, $panelId);
+            return;
+
+        case 'rb_limit_ask': {
+            $scope = (string) ($ctx['scope'] ?? 'prod');
+            $field = (string) ($ctx['field'] ?? 'speed');
+            $max = $field === 'speed' ? 10000 : 100;
+            $value = rb_limit_input((string) ($values['value'] ?? ''), $max);
+            $draft = (array) ($ctx['draft'] ?? []);
+            if ($value < 0) {
+                /* ورودی نامعتبر: همان پرسش دوباره، بدون گم‌شدن مقادیر قبلی */
+                wiz_start($uid, 'rb_limit_ask', rb_limit_ask_steps($field), $ctx);
+                return;
+            }
+            if ($scope === 'preset') {
+                $panelId = (int) ($ctx['panel_id'] ?? 0);
+                $base = (string) ($ctx['base'] ?? 'standard');
+                /* پیش‌نویس از ctx می‌آید (State با باز شدن پرسش عوض شده) */
+                $d = (array) ($ctx['draft'] ?? []);
+                if ($d === []) {
+                    $d = rb_preset_state($uid, $panelId, $base);
+                }
+                $d['panel_id'] = $panelId;
+                $d['base'] = $base;
+                if ($field === 'speed') {
+                    $d['speed'] = $value;
+                } else {
+                    $d['ip'] = $value;
+                }
+                rb_preset_save_state($uid, $d);
+                screen_rb_preset($uid, null, $panelId, $base);
+                return;
+            }
+            if ($scope === 'role') {
+                $panelId = (int) ($ctx['panel_id'] ?? 0);
+                $roleId = (int) ($ctx['role_id'] ?? 0);
+                $speed = (int) ($draft['speed_limit'] ?? 0);
+                $ip = (int) ($draft['ip_limit'] ?? 0);
+                if ($field === 'speed') {
+                    $speed = $value;
+                } else {
+                    $ip = $value;
+                }
+                $draft['speed_limit'] = $speed;
+                $draft['ip_limit'] = $ip;
+                rb_role_store_draft($uid, $panelId, rb_role_permission_keys($draft),
+                    rb_role_service_ids($draft), $speed, $ip,
+                    (string) ($draft['name'] ?? ''), $roleId);
+                screen_rb_role_editor($uid, null, $panelId, $roleId);
+                return;
+            }
+            $draft[$field === 'speed' ? 'speed' : 'ip'] = $value;
+            State::set($uid, 'rb_limits', $draft);
+            screen_rb_limits($uid, null);
+            return;
+        }
+
+        case 'rb_role_name':
+            $panelId = (int) ($ctx['panel_id'] ?? 0);
+            $roleName = trim((string) ($values['name'] ?? ''));
+            if ($panelId <= 0 || $roleName === '') {
+                Tg::send($uid, 'نام نقش خالی بود؛ دوباره بسازید.',
+                    [[btn('🎭 نقش‌ها', 'ad:rb:roles:' . $panelId, null, 'danger')]]);
+                return;
+            }
+            $roleId = DB::exec('INSERT INTO rb_roles(panel_id, name, role, permissions, services, '
+                . 'users_limit, speed_limit, ip_limit, note, active, created_at) '
+                . 'VALUES(?,?,?,?,?,?,?,?,?,1,?)',
+                [$panelId, mb_substr($roleName, 0, 60), 'standard',
+                 json_encode(['users.create', 'users.delete', 'users.reset_usage', 'users.revoke',
+                     'users.manage_speed_limit', 'users.manage_ip_limit']),
+                 '[]', 0, 0, 0, '', now_ts()]);
+            State::clear($uid);
+            screen_rb_role_editor($uid, null, $panelId, (int) $roleId);
             return;
 
         case 'panel_pass':
@@ -928,7 +1118,7 @@ function wiz_finish(int $uid, array $data): void
 function auto_role_id(array $panelRow): int
 {
     try {
-        $client = new PgPanel($panelRow);
+        $client = panel_client($panelRow);
         foreach (roles_normalize($client->roles()) as $role) {
             if (empty($role['owner'])) {
                 return (int) ($role['id'] ?? 0);
