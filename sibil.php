@@ -21,7 +21,7 @@
 
 declare(strict_types=1);
 
-const PANEL_VERSION = '3.24.3';
+const PANEL_VERSION = '3.24.4';
 const IRAN_OFFSET   = 3.5 * 3600;
 const DAY           = 86400;
 
@@ -31808,6 +31808,24 @@ function screen_find(int|string $chat, ?int $messageId): void
     Tg::show($chat, $messageId, $text, $rows);
 }
 
+/**
+ * مصرف دقیق برای کارت جستجو: مگابایت با دو رقم اعشار (هم‌قالب با خودِ پاسارگارد).
+ * فقط همین کارت از آن استفاده می‌کند؛ pg_size() دست‌نخورده می‌ماند.
+ */
+function pg_size_exact(int $bytes): string
+{
+    if ($bytes <= 0) {
+        return '0 مگابایت';
+    }
+    if ($bytes >= 1099511627776) {
+        return number_format($bytes / 1099511627776, 2) . ' ترابایت';
+    }
+    if ($bytes >= 1073741824) {
+        return number_format($bytes / 1073741824, 2) . ' گیگابایت';
+    }
+    return number_format($bytes / 1048576, 2) . ' مگابایت';
+}
+
 /** کارت کامل یک پنل فروخته‌شده برای مدیر */
 function screen_find_panel(int|string $chat, ?int $messageId, int $panelId): void
 {
@@ -31820,6 +31838,14 @@ function screen_find_panel(int|string $chat, ?int $messageId, int $panelId): voi
              [btn('« جستجوی سفارشات', 'ad:find', null, 'danger')]]);
         return;
     }
+    /* v3.24.4 — مصرف و تعداد کاربر همیشه از خودِ پاسارگارد خوانده می‌شوند.
+       قبلاً این کارت عدد ذخیره‌شدهٔ قدیمی را نشان می‌داد؛ برای پنل نامحدود
+       متر حجمی اصلاً آن را تازه نمی‌کند (فقط کارت جزئیات این کار را می‌کرد). */
+    $live = panel_sync_now($panel);
+    if ($live['ok']) {
+        $panel = DB::one('SELECT * FROM panels WHERE id=?', [$panelId]) ?? $panel;
+    }
+    $isUnlimited = panel_is_unlimited($panel);
     $owner = user_get((int) $panel['tg_id']);
     $ownerLabel = $owner !== null
         ? e(mb_substr(trim((string) ($owner['name'] ?: (string) $panel['tg_id'])), 0, 24))
@@ -31832,26 +31858,53 @@ function screen_find_panel(int|string $chat, ?int $messageId, int $panelId): voi
         : '— (پنل پاسارگارد حذف شده)';
     $cap = (int) ($panel['data_cap'] ?? 0);
     $used = (int) ($panel['last_usage'] ?? 0);
+    $usersNow = (int) ($panel['last_users'] ?? 0);
     $text = '📦 <b>پنل مشتری</b>' . "\n" . SEP . "\n"
         . '👤 نام کاربری: <code>' . e((string) $panel['panel_username']) . "</code>\n"
         . '🆔 شناسهٔ پنل در ربات: <code>' . (int) $panel['id'] . "</code>\n"
         . '📌 وضعیت: ' . panel_status_label((string) $panel['status'])
-        . ((int) ($panel['is_trial'] ?? 0) === 1 ? ' · 🧪 تست' : '') . "\n"
+        . ((int) ($panel['is_trial'] ?? 0) === 1 ? ' · 🧪 تست' : '')
+        . ($isUnlimited ? ' · ♾️ نامحدود' : '') . "\n"
         . '📊 سقف ترافیک کل: ' . ($cap > 0 ? pg_size($cap) : 'نامحدود') . "\n"
-        . '📉 ترافیک مصرفی: ' . pg_size($used)
+        . '📉 ترافیک مصرفی: <b>' . pg_size_exact($used) . '</b>'
         . ($cap > 0 ? ' (' . gb_step_text($used) . ' از ' . gb_step_text($cap) . ' گیگ)' : '')
         . "\n"
+        . '👥 کاربر ساخته‌شده در پنل: <b>' . fa_digits($usersNow) . '</b>' . "\n"
+        . '👥 سقف کاربر (User Limit): ' . fa_digits((int) ($panel['max_users'] ?? 0)) . "\n"
         . '📅 تاریخ ساخت: ' . fa_ts((int) ($panel['created_at'] ?? 0)) . "\n"
         . '⌛️ تاریخ انقضا: ' . fa_ts((int) ($panel['expires_at'] ?? 0)) . "\n"
         . '📱 دستگاه مجاز: ' . limit_text((int) ($panel['device_limit'] ?? 0)) . "\n"
-        . '👥 سقف کاربر (User Limit): ' . fa_digits((int) ($panel['max_users'] ?? 0)) . "\n"
         . '🌐 سرور/نود: ' . $server . "\n"
         . '👤 مالک در تلگرام: ' . $ownerLabel . "\n";
-    if ($canFull) {
-        $text .= SEP . "\n" . '💰 قیمت هر گیگ: ' . money((int) ($panel['per_gb_price'] ?? 0))
-            . ' · ⏱ ساعتی: ' . money((int) ($panel['hourly_price'] ?? 0)) . "\n";
+    if ($live['ok']) {
+        $text .= '🔄 <i>خوانده‌شده از پاسارگارد: ' . fa_ts(now_ts()) . '</i>' . "\n";
     } else {
-        $text .= SEP . "\n" . '<i>مبالغ و حذف دائمی پنل در سطح عملیات نمایش داده نمی‌شوند.</i>';
+        $lastSync = (int) ($panel['last_synced_at'] ?? 0);
+        $text .= '⚠️ <i>خواندن زندهٔ پنل ممکن نشد؛ عدد آخرین خواندن ('
+            . ($lastSync > 0 ? fa_ts($lastSync) : 'هرگز') . ') نشان داده شده است.</i>' . "\n";
+    }
+    $text .= SEP . "\n";
+    if ($canFull) {
+        if ($isUnlimited) {
+            $hourlyUnlimited = panel_is_hourly_unlimited($panel);
+            $text .= '♾️ صورتحساب: ' . ($hourlyUnlimited
+                    ? '<b>ساعتی</b> — فقط کاربرِ آنلاین پول می‌دهد'
+                    : 'طبق نقش پاسارگارد (بدون کسر ساعتی)') . "\n";
+            if ($hourlyUnlimited) {
+                $text .= ((int) ($panel['hourly_price'] ?? 0) > 0
+                        ? ('🏷 اجارهٔ ساعتی پنل: ' . money((int) $panel['hourly_price']) . " در ساعت\n")
+                        : ('🏷 اجارهٔ ساعتی پنل: <b>رایگان</b> ✅' . "\n"))
+                    . (unlimited_online_hourly_rate($panel) > 0
+                        ? ('👤 <b>نرخ هر کاربرِ آنلاین: ' . money(unlimited_online_hourly_rate($panel))
+                            . " در ساعت</b>\n")
+                        : ('👤 نرخ هر کاربرِ آنلاین: <b>رایگان</b> ✅' . "\n"));
+            }
+        } else {
+            $text .= '💰 قیمت هر گیگ: ' . money((int) ($panel['per_gb_price'] ?? 0))
+                . ' · ⏱ ساعتی: ' . money((int) ($panel['hourly_price'] ?? 0)) . "\n";
+        }
+    } else {
+        $text .= '<i>مبالغ و حذف دائمی پنل در سطح عملیات نمایش داده نمی‌شوند.</i>';
     }
     $id = (int) $panel['id'];
     $suspended = (string) $panel['status'] === 'suspended';
