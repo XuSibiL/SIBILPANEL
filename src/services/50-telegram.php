@@ -7,21 +7,63 @@ declare(strict_types=1);
  * POST JSON با ext-curl یا (اگر نصب نبود) با باینری curl.
  * خروجی: [بدنه یا null, متن خطا]
  */
+/**
+ * اجرای یک درخواست curl با پشتیبانی هم‌زمان از IPv4 و IPv6 (برای هر سروری).
+ *
+ * روش: اول curl خودش هر دو خانواده را امتحان می‌کند. اگر «اتصال» برقرار نشد
+ * (مثلاً سرور IPv6 ندارد و مسیر IPv6 بی‌پاسخ است یا به آن وصل نمی‌شود)، همان
+ * درخواست فقط یک‌بار با IPv4 تکرار می‌شود. تکرار فقط وقتی انجام می‌شود که هیچ
+ * اتصال TCP برقرار نشده باشد؛ یعنی درخواست هنوز به تلگرام یا پنل نرسیده و
+ * ارسال دوباره، پیام تکراری نمی‌سازد.
+ *
+ * $options: گزینه‌های curl به‌جز CURLOPT_TIMEOUT / CONNECTTIMEOUT / IPRESOLVE
+ * که این تابع خودش تنظیم می‌کند.
+ * خروجی: [بدنه یا false, متن خطا, کد HTTP]
+ */
+function curl_exec_dual_stack(string $url, array $options, int $timeout): array
+{
+    $started = microtime(true);
+    $timeout = max(2, $timeout);
+    /* اتصال اول کوتاه است (حداکثر ۱/۳ بودجه و ۱۰ ثانیه) تا برای تلاش دوم IPv4 وقت بماند */
+    $connectTimeout = min(10, max(1, intdiv($timeout, 3)));
+    $body = false;
+    $error = '';
+    $status = 0;
+    foreach ([CURL_IPRESOLVE_WHATEVER, CURL_IPRESOLVE_V4] as $attempt => $resolve) {
+        $left = (int) floor($timeout - (microtime(true) - $started));
+        if ($attempt > 0 && $left < 2) {
+            break;
+        }
+        $opts = $options;
+        $opts[CURLOPT_IPRESOLVE] = $resolve;
+        $opts[CURLOPT_CONNECTTIMEOUT] = $attempt === 0 ? $connectTimeout : max(1, min($connectTimeout, $left));
+        $opts[CURLOPT_TIMEOUT] = $attempt === 0 ? $timeout : max(2, $left);
+        $ch = curl_init($url);
+        curl_setopt_array($ch, $opts);
+        $body = curl_exec($ch);
+        $error = curl_error($ch);
+        $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $connected = (float) curl_getinfo($ch, CURLINFO_CONNECT_TIME) > 0;
+        $errno = curl_errno($ch);
+        curl_close($ch);
+        /* 6 = resolve، 7 = connect، 28 = timeout: فقط وقتی هنوز وصل نشده‌ایم */
+        if ($body !== false || $connected || !in_array($errno, [6, 7, 28], true)) {
+            break;
+        }
+    }
+    return [$body, $error, $status];
+}
+
 function http_post_json(string $url, array $payload, int $timeout = 60): array
 {
     $json = json_encode($payload, JSON_UNESCAPED_UNICODE);
     if (function_exists('curl_init')) {
-        $ch = curl_init($url);
-        curl_setopt_array($ch, [
+        [$body, $error] = curl_exec_dual_stack($url, [
             CURLOPT_POST           => true,
             CURLOPT_POSTFIELDS     => $json,
             CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
             CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_TIMEOUT        => $timeout,
-        ]);
-        $body = curl_exec($ch);
-        $error = curl_error($ch);
-        curl_close($ch);
+        ], $timeout);
         return $body === false ? [null, $error] : [(string) $body, ''];
     }
     $binary = curl_binary();
@@ -747,11 +789,9 @@ function http_request(string $method, string $url, array $headers = [], ?string 
         return (array) call_user_func($GLOBALS['panel_http_mock'], $method, $url, $headers, $body);
     }
     if (function_exists('curl_init')) {
-        $ch = curl_init($url);
         $options = [
             CURLOPT_CUSTOMREQUEST  => strtoupper($method),
             CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_TIMEOUT        => $timeout,
             CURLOPT_HTTPHEADER     => $headers,
         ];
         if ($body !== null) {
@@ -761,11 +801,7 @@ function http_request(string $method, string $url, array $headers = [], ?string 
             $options[CURLOPT_SSL_VERIFYPEER] = false;
             $options[CURLOPT_SSL_VERIFYHOST] = 0;
         }
-        curl_setopt_array($ch, $options);
-        $result = curl_exec($ch);
-        $error = curl_error($ch);
-        $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
+        [$result, $error, $status] = curl_exec_dual_stack($url, $options, $timeout);
         return $result === false ? [null, $error, 0] : [(string) $result, '', $status];
     }
     $binary = curl_binary();

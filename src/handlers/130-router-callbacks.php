@@ -1455,11 +1455,14 @@ function handle_callback_inner(array $cb): void
             if ($op === 'pn') {
                 $panelId = (int) ($parts[3] ?? 0);
                 $act = (string) ($parts[4] ?? '');
+                /* ad:find:pn:ID:ACT:u:TGID — پنل از کارت کاربر باز شده؛ بازگشت به همان کاربر */
+                $backUser = (($parts[5] ?? '') === 'u') ? (int) ($parts[6] ?? 0) : 0;
+                $back = $backUser > 0 ? ':u:' . $backUser : '';
                 $panel = $panelId > 0 ? DB::one('SELECT * FROM panels WHERE id=?',
                     [$panelId]) : null;
                 if ($panel === null) {
                     Tg::answer($cbId, 'پنل پیدا نشد.', true);
-                    screen_find_panel($chatId, $messageId, $panelId);
+                    screen_find_panel($chatId, $messageId, $panelId, $backUser);
                     return;
                 }
                 if ($act === 'sus' || $act === 'res') {
@@ -1469,13 +1472,13 @@ function handle_callback_inner(array $cb): void
                         resume_panel($panel, $uid);
                     }
                     Tg::answer($cbId, $act === 'sus' ? 'پنل معلق شد' : 'پنل فعال شد', false);
-                    screen_find_panel($chatId, $messageId, $panelId);
+                    screen_find_panel($chatId, $messageId, $panelId, $backUser);
                     return;
                 }
                 if ($act === 'ulup' || $act === 'uldn') {
                     [$okL, $msgL] = admin_panel_user_limit($panelId, $act === 'ulup' ? 5 : -5);
                     Tg::answer($cbId, $okL ? 'سقف کاربر تغییر کرد' : $msgL, !$okL);
-                    screen_find_panel($chatId, $messageId, $panelId);
+                    screen_find_panel($chatId, $messageId, $panelId, $backUser);
                     return;
                 }
                 if ($act === 'ext') {
@@ -1484,7 +1487,7 @@ function handle_callback_inner(array $cb): void
                             'int', 0, '➕ تمدید پنل'),
                         step_def('days', 'چند روز اضافه شود؟ (۰ = بدون تغییر تاریخ)',
                             'int', 0, '➕ تمدید پنل'),
-                    ], ['panel_id' => $panelId]);
+                    ], ['panel_id' => $panelId, 'back_user' => $backUser]);
                     return;
                 }
                 if ($act === 'del') {
@@ -1496,24 +1499,29 @@ function handle_callback_inner(array $cb): void
 "
                         . '<i>پنل از سرور پاسارگارد و از دیتابیس ربات پاک می‌شود؛ '
                         . 'این کار برگشت‌پذیر نیست.</i>',
-                        [[btn('✅ بله، کامل حذف کنید', 'ad:find:pn:' . $panelId . ':delok',
+                        [[btn('✅ بله، کامل حذف کنید', 'ad:find:pn:' . $panelId . ':delok' . $back,
                             null, 'danger')],
-                         [btn('« انصراف', 'ad:find:pn:' . $panelId, null, 'primary')]]);
+                         [btn('« انصراف', 'ad:find:pn:' . $panelId . $back, null, 'primary')]]);
                     return;
                 }
                 if ($act === 'delok') {
                     [$okD, $msgD] = admin_panel_delete($panelId, $uid);
                     Tg::answer($cbId, $okD ? 'حذف شد' : $msgD, !$okD);
-                    Tg::send($chatId, $msgD, [[btn('« جستجوی سفارشات', 'ad:find',
-                        null, 'danger')]]);
+                    Tg::send($chatId, $msgD, [$backUser > 0
+                        ? [btn('👤 برگشت به کارت کاربر', 'ad:u:' . $backUser, null, 'danger')]
+                        : [btn('« جستجوی سفارشات', 'ad:find', null, 'danger')]]);
                     return;
                 }
-                screen_find_panel($chatId, $messageId, $panelId);
+                screen_find_panel($chatId, $messageId, $panelId, $backUser);
                 return;
             }
             screen_find($chatId, $messageId);
             return;
         case 'users':
+            if (in_array((string) ($parts[2] ?? ''), ['new', 'blocked'], true)) {
+                screen_user_list($chatId, $messageId, (string) $parts[2]);
+                return;
+            }
             $page = (int) ($parts[2] ?? 1);
             $query = isset($parts[3]) ? urldecode((string) $parts[3]) : '';
             if ($page < 1) {
@@ -1547,6 +1555,19 @@ function handle_callback_inner(array $cb): void
                 Tg::answer($cbId, 'موجودی صفر شد', false);
                 support_send_admin_message($uid, $tgId, '👛 موجودی کیف پولتان توسط پشتیبانی صفر شد.');
                 screen_user_card($chatId, $messageId, $tgId);
+                return;
+            }
+            if ($sub === 'slotadd' || $sub === 'slotdel') {
+                if (!admin_can($uid, 'full')) {
+                    Tg::answer($cbId, 'این کار فقط برای مدیر کامل است.', true);
+                    return;
+                }
+                $slotSign = $sub === 'slotdel' ? -1 : 1;
+                wiz_start($uid, 'user_slots', [
+                    step_def('count', $slotSign < 0
+                        ? 'چند اسلات از این کاربر کم شود؟ (فقط اسلات خریداری‌شده کم می‌شود)'
+                        : 'چند اسلات برای این کاربر اضافه شود؟', 'int', 1, '🧩 اسلات کاربر'),
+                ], ['tg_id' => $tgId, 'sign' => $slotSign]);
                 return;
             }
             if ($sub === 'slots') {
@@ -1605,29 +1626,7 @@ function handle_callback_inner(array $cb): void
                 return;
             }
             if ($sub === 'panels') {
-                $rows2 = DB::all('SELECT * FROM panels WHERE tg_id=? ORDER BY id DESC LIMIT 10',
-                    [$tgId]);
-                $icons = ['active' => '🟢', 'suspended' => '🟡', 'expired' => '🔴',
-                          'deleted' => '⚪️'];
-                $text = '📦 <b>پنل‌ها و سرویس‌های کاربر</b> <code>' . $tgId . "</code>\n"
-                    . SEP . "\n";
-                if (!$rows2) {
-                    $text .= 'این کاربر هیچ پنلی ندارد.';
-                }
-                foreach ($rows2 as $panelRow2) {
-                    $pgName = (string) DB::val('SELECT name FROM pg_panels WHERE id=?',
-                        [(int) ($panelRow2['pg_panel_id'] ?? 0)], '');
-                    $text .= ($icons[(string) $panelRow2['status']] ?? '⚪️')
-                        . ((int) ($panelRow2['is_trial'] ?? 0) === 1 ? '🧪 ' : ' ')
-                        . '<code>' . e((string) $panelRow2['panel_username']) . '</code>'
-                        . ($pgName !== '' ? ' · ' . e($pgName) : '') . "\n"
-                        . '   👥 ' . fa_digits((int) ($panelRow2['last_users'] ?? 0)) . '/'
-                        . fa_digits((int) ($panelRow2['max_users'] ?? 0)) . ' کاربر'
-                        . ' · 📊 ' . gb_step_text((int) ($panelRow2['last_usage'] ?? 0)) . ' گیگ'
-                        . ' · 📅 تا ' . fa_ts((int) ($panelRow2['expires_at'] ?? 0)) . "\n";
-                }
-                Tg::show($chatId, $messageId, $text,
-                    [[btn('« کاربر', 'ad:u:' . $tgId, null, 'danger')]]);
+                screen_user_panels($chatId, $messageId, $tgId);
                 return;
             }
             if ($sub === 'gift') {

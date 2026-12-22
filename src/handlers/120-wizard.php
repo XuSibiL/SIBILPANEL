@@ -890,7 +890,7 @@ function wiz_finish(int $uid, array $data): void
             $days = max(0, (int) ($values['days'] ?? 0));
             [$okE, $msgE] = admin_panel_extend($panelId, $gigs, $days, $uid);
             Tg::send($uid, $msgE);
-            screen_find_panel($uid, null, $panelId);
+            screen_find_panel($uid, null, $panelId, (int) ($ctx['back_user'] ?? 0));
             return;
 
         case 'usermsg':
@@ -915,6 +915,53 @@ function wiz_finish(int $uid, array $data): void
                     . '</code>' . "\n" . 'درصد: ' . fa_digits($percent) . '٪', 'sales');
             }
             Tg::send($uid, $msgGift, [[btn('« کاربر', 'ad:u:' . $tgId, null, 'danger')]]);
+            return;
+
+        case 'user_slots':
+            /* v3.25.0 — افزودن یا کاهش اسلات خریداری‌شدهٔ کاربر توسط مدیر کامل.
+               کاهش فقط روی اسلات‌های خریداری‌شده است؛ پنل‌ها دست نمی‌خورند. */
+            $tgId = (int) ($ctx['tg_id'] ?? 0);
+            $count = max(0, (int) ($values['count'] ?? 0));
+            $backKb = [[btn('« کاربر', 'ad:u:' . $tgId, null, 'success')]];
+            if ($count < 1) {
+                Tg::send($uid, 'تعداد باید حداقل ۱ باشد؛ تغییری ندادم.', $backKb);
+                return;
+            }
+            if ((int) ($ctx['sign'] ?? 1) < 0) {
+                $bought = (int) (slots_total($tgId)[1] ?? 0);
+                $take = min($count, $bought);
+                if ($take < 1) {
+                    Tg::send($uid, '🧩 این کاربر اسلات خریداری‌شده ندارد؛ چیزی کم نشد.', $backKb);
+                    return;
+                }
+                $left = $take;
+                foreach (DB::all('SELECT * FROM slots WHERE tg_id=? AND count>0 ORDER BY id DESC',
+                    [$tgId]) as $slotRow) {
+                    if ($left <= 0) {
+                        break;
+                    }
+                    $dec = min($left, (int) $slotRow['count']);
+                    DB::exec('UPDATE slots SET count=count-? WHERE id=?', [$dec, (int) $slotRow['id']]);
+                    $left -= $dec;
+                }
+                $delta = -$take;
+            } else {
+                DB::exec('INSERT INTO slots(tg_id, count, expires_at, created_at) VALUES(?,?,?,?)',
+                    [$tgId, $count, null, now_ts()]);
+                $delta = $count;
+            }
+            [$freeNow, $boughtNow, $usedNow] = slots_total($tgId);
+            $availNow = max(0, $freeNow + $boughtNow - $usedNow);
+            $warn = ($freeNow + $boughtNow - $usedNow) < 0
+                ? "\n⚠️ این کاربر بیش از اسلات آزادش پنل دارد؛ هیچ پنلی حذف نشد." : '';
+            support_send_admin_message($uid, $tgId, '🧩 تعداد اسلات‌های شما تغییر کرد: <b>'
+                . ($delta > 0 ? '+' : '−') . fa_digits(abs($delta)) . '</b>' . "\n"
+                . 'اسلات آزاد فعلی: <b>' . fa_digits($availNow) . '</b>');
+            post_report('🧩 <b>تغییر اسلات توسط ادمین</b>' . "\n" . 'کاربر <code>' . $tgId
+                . '</code> · ' . ($delta > 0 ? '+' : '−') . fa_digits(abs($delta)) . ' اسلات',
+                'sales');
+            Tg::send($uid, '✅ انجام شد.' . "\n" . 'اسلات خریداری‌شده: <b>' . fa_digits($boughtNow)
+                . '</b> · آزاد: <b>' . fa_digits($availNow) . '</b>' . $warn, $backKb);
             return;
 
         case 'trackcode':

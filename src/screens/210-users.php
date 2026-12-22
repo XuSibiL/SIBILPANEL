@@ -7,35 +7,104 @@ function screen_users(int|string $chat, ?int $messageId, int $page = 1, string $
 {
     $canFull = admin_can(console_actor_id(), 'full');
     purge_ghost_users();   // ردیف‌های ساختگی جستجو در فهرست نمی‌آیند
-    $total = (int) DB::val('SELECT COUNT(*) FROM users WHERE 1=1' . bot_self_sql(), [], 0);
-    $blocked = (int) DB::val('SELECT COUNT(*) FROM users WHERE is_blocked=1' . bot_self_sql(),
-        [], 0);
-    $today = (int) DB::val('SELECT COUNT(*) FROM users WHERE created_at>=?' . bot_self_sql(),
+    $self = bot_self_sql();
+    $total = (int) DB::val('SELECT COUNT(*) FROM users WHERE 1=1' . $self, [], 0);
+    $blocked = (int) DB::val('SELECT COUNT(*) FROM users WHERE is_blocked=1' . $self, [], 0);
+    $today = (int) DB::val('SELECT COUNT(*) FROM users WHERE created_at>=?' . $self,
         [now_ts() - DAY], 0);
-    $rich = (int) DB::val('SELECT COUNT(*) FROM users WHERE balance>0' . bot_self_sql(), [], 0);
-    /* هیچ دکمهٔ شیشه‌ای و هیچ ردیف کاربری این‌جا نیست: فقط یک دکمهٔ جستجو،
-       بعد از زدن آن ربات شناسه می‌خواهد و مستقیم کارت همان کاربر باز می‌شود. */
+    $week = (int) DB::val('SELECT COUNT(*) FROM users WHERE created_at>=?' . $self,
+        [now_ts() - 7 * DAY], 0);
+    $withPanel = (int) DB::val("SELECT COUNT(DISTINCT tg_id) FROM panels "
+        . "WHERE status IN ('active','suspended')", [], 0);
+    /* هیچ دکمهٔ شیشه‌ای و هیچ ردیف کاربری این‌جا نیست: جستجو، آخرین کاربران و مسدودها. */
     $text = "👥 <b>مدیریت کاربران</b>\n" . SEP . "\n"
-        . '📊 کل کاربران: <b>' . fa_digits($total) . "</b>\n";
+        . '📊 کل کاربران: <b>' . fa_digits($total) . "</b>\n"
+        . '🆕 عضو امروز: ' . fa_digits($today) . ' · ۷ روز اخیر: ' . fa_digits($week) . "\n"
+        . '🟢 کاربر با پنل فعال: ' . fa_digits($withPanel) . "\n";
     if ($canFull) {
-        $text .= '🟢 کیف پول دار: ' . fa_digits($rich) . "\n";
+        $rich = (int) DB::val('SELECT COUNT(*) FROM users WHERE balance>0' . $self, [], 0);
+        $richSum = (int) DB::val('SELECT COALESCE(SUM(balance),0) FROM users WHERE balance>0'
+            . $self, [], 0);
+        $text .= '💳 کیف پول‌دار: ' . fa_digits($rich) . ' · جمع موجودی: <b>' . money($richSum)
+            . "</b>\n";
     }
     $text .= '🚫 مسدود: ' . fa_digits($blocked) . "\n"
-        . '🆕 امروز: ' . fa_digits($today) . "\n"
         . SEP . "\n"
-        . 'برای دیدن کارت یک کاربر، دکمهٔ «🔍 جستجوی کاربر» را بزنید و شناسهٔ عددی '
-        . 'یا یوزرنیم او را بفرستید.';
+        . 'برای کارت یک کاربر «🔍 جستجوی کاربر» را بزنید و شناسهٔ عددی یا یوزرنیم او را بفرستید. '
+        . 'فهرست «🆕 آخرین کاربران» و «🚫 مسدودها» هم با یک دکمه باز می‌شود.';
     if ($query !== '') {
         $text .= "\n" . '🔎 جستجوی قبلی: <i>' . e($query) . '</i>';
     }
     Tg::show($chat, $messageId, $text, [
         [btn('🔍 جستجوی کاربر', 'ad:usearch', null, 'success')],
+        [btn('🆕 آخرین کاربران', 'ad:users:new', null, 'primary'),
+         btn('🚫 مسدودها', 'ad:users:blocked', null, 'danger')],
         [btn('« مدیریت', 'ad:home', null, 'danger')],
     ]);
 }
 
+/** فهرست ۱۰ کاربر آخر یا کاربران مسدود؛ هر کاربر یک دکمه دارد که کارتش را باز می‌کند. */
+function screen_user_list(int|string $chat, ?int $messageId, string $mode): void
+{
+    $self = bot_self_sql();
+    $blockedMode = $mode === 'blocked';
+    $rows = $blockedMode
+        ? DB::all('SELECT * FROM users WHERE is_blocked=1' . $self . ' ORDER BY tg_id DESC LIMIT 10')
+        : DB::all('SELECT * FROM users WHERE 1=1' . $self
+            . ' ORDER BY created_at DESC, tg_id DESC LIMIT 10');
+    $text = ($blockedMode ? '🚫 <b>کاربران مسدود</b>' : '🆕 <b>آخرین کاربران عضوشده</b>') . "\n"
+        . SEP . "\n";
+    if ($rows === []) {
+        $text .= $blockedMode ? 'هیچ کاربر مسدودی نداریم.' : 'هنوز کاربری ثبت نشده است.';
+    }
+    $buttons = [];
+    foreach ($rows as $row) {
+        $tgId = (int) $row['tg_id'];
+        $name = trim((string) ($row['name'] ?? ''));
+        $uname = trim((string) ($row['uname'] ?? ''));
+        $text .= '• <b>' . e($name !== '' ? mb_substr($name, 0, 24) : 'بدون‌نام') . '</b> · <code>'
+            . $tgId . '</code>' . ($uname !== '' ? ' · @' . e($uname) : '')
+            . ' · ' . fa_ts((int) ($row['created_at'] ?? 0)) . "\n";
+        $buttons[] = [btn('👤 ' . mb_substr($name !== '' ? $name : 'بدون‌نام', 0, 16) . ' · ' . $tgId,
+            'ad:u:' . $tgId, null, $blockedMode ? 'danger' : 'primary')];
+    }
+    $buttons[] = [btn('« مدیریت کاربران', 'ad:users', null, 'danger')];
+    Tg::show($chat, $messageId, $text, $buttons);
+}
+
+/** شمارش پنل‌های یک کاربر به تفکیک وضعیت + جمع کاربر و ترافیک (کارت کاربر و فهرست پنل‌ها) */
+function user_panel_counts(int $tgId): array
+{
+    $out = ['all' => 0, 'active' => 0, 'suspended' => 0, 'expired' => 0, 'deleted' => 0,
+            'users' => 0, 'traffic' => 0];
+    $rows = DB::all('SELECT status, COUNT(*) AS c, COALESCE(SUM(last_users),0) AS u, '
+        . 'COALESCE(SUM(last_usage),0) AS t FROM panels WHERE tg_id=? GROUP BY status', [$tgId]);
+    foreach ($rows as $row) {
+        $status = (string) $row['status'];
+        $count = (int) $row['c'];
+        $out['all'] += $count;
+        if (array_key_exists($status, $out)) {
+            $out[$status] += $count;
+        }
+        if ($status !== 'deleted') {
+            $out['users'] += (int) $row['u'];
+        }
+        $out['traffic'] += (int) $row['t'];
+    }
+    return $out;
+}
+
+/** خریدهای تحویل‌شدهٔ کاربر (بدون شارژ کیف پول): تعداد و جمع مبلغ قابل‌پرداخت */
+function user_order_totals(int $tgId): array
+{
+    $row = DB::one("SELECT COUNT(*) AS c, COALESCE(SUM(payable),0) AS s FROM orders "
+        . "WHERE tg_id=? AND status='delivered' AND kind<>'topup'", [$tgId]);
+    return ['count' => (int) ($row['c'] ?? 0), 'paid' => (int) ($row['s'] ?? 0)];
+}
+
 /**
- * کارت کامل یک کاربر برای مدیر — همهٔ چیزهایی که در این ربات وجود دارد.
+ * کارت کامل یک کاربر برای مدیر — همهٔ اطلاعاتی که این ربات دربارهٔ کاربر دارد، یک‌جا.
+ * (v3.25.0: اسلات‌ها، خریدها و وضعیت پنل‌ها اضافه شد و افزودن/کاهش اسلات روی کارت آمد.)
  */
 function screen_user_card(int|string $chat, ?int $messageId, int $tgId): void
 {
@@ -52,26 +121,27 @@ function screen_user_card(int|string $chat, ?int $messageId, int $tgId): void
     $canFull = admin_can($viewer, 'full');
     $canOps = admin_can($viewer, 'ops') && !$canFull;
     $name = trim((string) ($user['name'] ?? ''));
-    $activePanels = (int) DB::val("SELECT COUNT(*) FROM panels WHERE tg_id=? "
-        . "AND status IN ('active','suspended')", [$tgId], 0);
     $blocked = (int) ($user['is_blocked'] ?? 0) === 1;
     $uname = trim((string) ($user['uname'] ?? ''));
     $refBy = (int) ($user['referred_by'] ?? 0);
+    $lastSeen = (int) ($user['last_seen'] ?? 0);
+    $pc = user_panel_counts($tgId);
+    $activePanels = $pc['active'] + $pc['suspended'];
 
-    $text = '👤 <b>اطلاعات کاربری: ' . e($name !== '' ? $name : 'بدون‌نام') . "</b>\n"
+    $text = '👤 <b>کارت کاربر</b> · ' . e($name !== '' ? $name : 'بدون‌نام') . "\n"
         . SEP . "\n"
-        . '📌 وضعیت: ' . ($blocked ? '🚫 مسدود' : '🟢 فعال') . "\n"
         . '🔗 یوزرنیم: ' . ($uname !== '' ? '@' . e($uname) : '—') . "\n"
         . '🆔 شناسهٔ عددی: <code>' . $tgId . "</code>\n"
-        . '📅 تاریخ عضویت: ' . fa_ts((int) ($user['created_at'] ?? 0)) . "\n"
-        . '📦 پنل‌های فعال: ' . fa_digits($activePanels) . "\n";
+        . '📌 وضعیت: ' . ($blocked ? '🚫 مسدود' : '🟢 فعال') . "\n"
+        . '📅 عضویت: ' . fa_ts((int) ($user['created_at'] ?? 0)) . "\n"
+        . '🕒 آخرین بازدید: ' . ($lastSeen > 0 ? fa_ts($lastSeen) : '—') . "\n";
 
     if ($canFull) {
         $balance = (int) $user['balance'];
         $deposits = (int) DB::val('SELECT COALESCE(SUM(amount),0) FROM wallet_tx '
             . "WHERE tg_id=? AND amount>0 AND kind IN ('topup','admin')", [$tgId], 0);
-        $traffic = (int) DB::val('SELECT COALESCE(SUM(last_usage),0) FROM panels WHERE tg_id=?',
-            [$tgId], 0);
+        $depCount = (int) ($user['deposit_count'] ?? 0);
+        $orders = user_order_totals($tgId);
         $subs = (int) DB::val('SELECT COUNT(*) FROM users WHERE referred_by=?', [$tgId], 0);
         $level = kyc_level($tgId);
         $phone = trim((string) ($user['phone'] ?? ''));
@@ -82,23 +152,40 @@ function screen_user_card(int|string $chat, ?int $messageId, int $tgId): void
                 ? mb_substr(trim((string) ($refUser['name'] ?: (string) $refBy)), 0, 20)
                 . ' · <code>' . $refBy . '</code>' : '<code>' . $refBy . '</code>';
         }
+        [$free, $bought, $used] = slots_total($tgId);
+        $available = slots_available($tgId);
+
         $text .= '📱 شمارهٔ موبایل: ' . ($phone !== '' ? '<code>' . e($phone) . '</code>' : '—') . "\n"
             . '🪪 سطح احراز هویت: ' . kyc_level_emoji($level) . ' سطح '
             . fa_digits($level) . ' از ' . fa_digits(KYC_MAX_LEVEL) . "\n"
-            . '🎁 معرف کاربر: ' . ($refBy > 0 ? $refName : 'ندارد (ثبت‌نام مستقیم)') . "\n"
-            . '👥 تعداد زیرمجموعه: ' . fa_digits($subs) . "\n"
+            . '🎁 معرف: ' . ($refBy > 0 ? $refName : 'ندارد (ثبت‌نام مستقیم)') . "\n"
+            . '👥 زیرمجموعه: ' . fa_digits($subs) . ' نفر' . "\n"
             . SEP . "\n"
-            . "💎 <b>وضعیت مالی و سرویس‌ها:</b>\n"
+            . "💎 <b>مالی</b>\n"
             . '👛 موجودی کیف پول: <b>' . money($balance) . "</b>\n"
-            . '💵 مجموع واریزها: ' . money($deposits) . "\n"
-            . '📊 مجموع ترافیک مصرف‌شده: ' . gb_step_text($traffic) . " گیگابایت\n"
+            . '💵 مجموع واریزها: ' . money($deposits) . ' · ' . fa_digits($depCount) . " بار\n"
+            . '🛒 خریدهای تحویل‌شده: ' . fa_digits($orders['count']) . ' · جمع: '
+            . money($orders['paid']) . "\n"
             . '🎁 تخفیف اختصاصی: ' . user_discount_text($user) . "\n"
             . '🧪 سهمیهٔ مؤثر تست: <b>' . (admin_trial_unlimited($tgId)
                 ? 'نامحدود (مدیر)'
-                : fa_digits(trial_used($tgId)) . ' از ' . fa_digits(trial_quota_limit())) . '</b>';
+                : fa_digits(trial_used($tgId)) . ' از ' . fa_digits(trial_quota_limit())) . "</b>\n"
+            . SEP . "\n"
+            . "🧩 <b>اسلات‌ها</b>\n"
+            . '✅ آزاد: <b>' . fa_digits($available) . "</b> · 🛒 خریداری‌شده: "
+            . fa_digits($bought) . "\n"
+            . '🎁 رایگان: ' . fa_digits($free) . ' · 📦 مصرف‌شده: ' . fa_digits($used) . "\n"
+            . SEP . "\n"
+            . "📦 <b>پنل‌ها و سرویس‌ها</b>\n"
+            . '📊 کل پنل‌ها: <b>' . fa_digits($pc['all']) . '</b> · 🟢 ' . fa_digits($pc['active'])
+            . ' فعال · 🟡 ' . fa_digits($pc['suspended']) . ' معلق · 🔴 '
+            . fa_digits($pc['expired']) . " منقضی\n"
+            . '👥 کاربر ساخته‌شده روی پنل‌ها: ' . fa_digits($pc['users']) . "\n"
+            . '📈 مجموع ترافیک مصرف‌شده: ' . pg_size_exact($pc['traffic']) . "\n";
     } else {
-        $text .= SEP . "\n"
-            . '<i>اطلاعات مالی، شمارهٔ کارت و احراز هویت در سطح شما نمایش داده نمی‌شود.</i>';
+        $text .= '📦 پنل‌های فعال: ' . fa_digits($activePanels) . "\n"
+            . SEP . "\n"
+            . '<i>اطلاعات مالی، اسلات، شمارهٔ کارت و احراز هویت در سطح شما نمایش داده نمی‌شود.</i>';
     }
 
     $id = $tgId;
@@ -106,20 +193,23 @@ function screen_user_card(int|string $chat, ?int $messageId, int $tgId): void
         $rows = [
             [btn('➕ افزایش موجودی', 'ad:u:' . $id . ':add', null, 'success'),
              btn('➖ کسر موجودی', 'ad:u:' . $id . ':sub', null, 'danger')],
-            [btn('📦 پنل‌ها و سرویس‌های کاربر', 'ad:u:' . $id . ':panels'),
-             btn('🧾 سوابق تراکنش‌ها', 'ad:u:' . $id . ':tx')],
-            [btn($blocked ? '🚫 رفع مسدودی' : '🚫 مسدودسازی', 'ad:u:' . $id . ':block', null,
-                 $blocked ? 'success' : 'danger'),
+            [btn('🧩 افزودن اسلات', 'ad:u:' . $id . ':slotadd', null, 'success'),
+             btn('➖ کاهش اسلات', 'ad:u:' . $id . ':slotdel', null, 'danger')],
+            [btn('📦 پنل‌ها و سرویس‌های کاربر', 'ad:u:' . $id . ':panels', null, 'primary'),
+             btn('🛒 سفارش‌ها', 'ad:u:' . $id . ':orders', null, 'primary')],
+            [btn('🧾 سوابق تراکنش‌ها', 'ad:u:' . $id . ':tx'),
              btn('🎁 اعطای تخفیف اختصاصی', 'ad:u:' . $id . ':gift', null, 'success')],
             [btn('🪪 تغییر دستی سطح احراز', 'ad:u:' . $id . ':kyc'),
              btn('📩 ارسال پیام به کاربر', 'ad:u:' . $id . ':msg', null, 'success')],
-            [btn('🔄 ریست تست', 'ad:u:' . $id . ':trialreset', null, 'primary'),
-             btn('🔄 همگام‌سازی و بروزرسانی', 'ad:u:' . $id . ':sync', null, 'primary')],
+            [btn($blocked ? '🚫 رفع مسدودی' : '🚫 مسدودسازی', 'ad:u:' . $id . ':block', null,
+                 $blocked ? 'success' : 'danger'),
+             btn('🔄 ریست تست', 'ad:u:' . $id . ':trialreset', null, 'primary')],
+            [btn('🔄 همگام‌سازی و بروزرسانی', 'ad:u:' . $id . ':sync', null, 'primary')],
             [btn('🔙 بازگشت', 'ad:users', null, 'danger')],
         ];
     } elseif ($canOps) {
         $rows = [
-            [btn('📦 پنل‌ها و سرویس‌های کاربر', 'ad:u:' . $id . ':panels'),
+            [btn('📦 پنل‌ها و سرویس‌های کاربر', 'ad:u:' . $id . ':panels', null, 'primary'),
              btn('🔄 همگام‌سازی پنل‌ها', 'ad:u:' . $id . ':sync', null, 'primary')],
             [btn('📩 پیام به کاربر', 'ad:u:' . $id . ':msg', null, 'success')],
             [btn('🔙 بازگشت', 'ad:users', null, 'danger')],
@@ -127,12 +217,61 @@ function screen_user_card(int|string $chat, ?int $messageId, int $tgId): void
     } else {
         /* پشتیبانی: مشاهدهٔ کاربر و پاسخ‌گویی، بدون تغییر مالی/فنی. */
         $rows = [
-            [btn('📦 پنل‌ها و سرویس‌های کاربر', 'ad:u:' . $id . ':panels')],
+            [btn('📦 پنل‌ها و سرویس‌های کاربر', 'ad:u:' . $id . ':panels', null, 'primary')],
             [btn('📩 پاسخ به کاربر', 'ad:u:' . $id . ':msg', null, 'success')],
             [btn('🔙 بازگشت', 'ad:users', null, 'danger')],
         ];
     }
     Tg::show($chat, $messageId, $text, $rows);
+}
+
+/**
+ * فهرست پنل‌های یک کاربر. هر پنل یک دکمه دارد که کارت کامل همان پنل
+ * (با همهٔ تنظیمات و اقدام‌های مدیر) را باز می‌کند.
+ */
+function screen_user_panels(int|string $chat, ?int $messageId, int $tgId): void
+{
+    $pc = user_panel_counts($tgId);
+    $rows = DB::all('SELECT * FROM panels WHERE tg_id=? ORDER BY id DESC LIMIT 10', [$tgId]);
+    $icons = ['active' => '🟢', 'suspended' => '🟡', 'expired' => '🔴', 'deleted' => '⚫️'];
+    $text = '📦 <b>پنل‌ها و سرویس‌های کاربر</b>' . "\n"
+        . '👤 <code>' . $tgId . "</code>\n" . SEP . "\n"
+        . '📊 کل: <b>' . fa_digits($pc['all']) . '</b> · 🟢 ' . fa_digits($pc['active'])
+        . ' فعال · 🟡 ' . fa_digits($pc['suspended']) . ' معلق · 🔴 ' . fa_digits($pc['expired'])
+        . ' منقضی · ⚫️ ' . fa_digits($pc['deleted']) . " حذف‌شده\n"
+        . '👥 کاربر ساخته‌شده: ' . fa_digits($pc['users']) . ' · 📈 ترافیک: '
+        . pg_size_exact($pc['traffic']) . "\n";
+    if ($rows === []) {
+        $text .= SEP . "\n" . 'این کاربر هنوز هیچ پنلی ندارد.';
+    }
+    $buttons = [];
+    foreach ($rows as $panel) {
+        $pid = (int) $panel['id'];
+        $status = (string) $panel['status'];
+        $username = (string) $panel['panel_username'];
+        $pgName = (string) DB::val('SELECT name FROM pg_panels WHERE id=?',
+            [(int) ($panel['pg_panel_id'] ?? 0)], '');
+        $type = panel_is_unlimited($panel)
+            ? (panel_is_hourly_unlimited($panel) ? '♾️ نامحدود · ساعتی' : '♾️ نامحدود')
+            : '📊 حجمی';
+        $expires = (int) ($panel['expires_at'] ?? 0);
+        $text .= SEP . "\n"
+            . ($icons[$status] ?? '⚪️') . ((int) ($panel['is_trial'] ?? 0) === 1 ? ' 🧪' : '')
+            . ' <b><code>' . e($username) . "</code></b>\n"
+            . '   ' . $type . ($pgName !== '' ? ' · ' . e($pgName) : '') . "\n"
+            . '   👥 ' . fa_digits((int) ($panel['last_users'] ?? 0)) . '/'
+            . fa_digits((int) ($panel['max_users'] ?? 0)) . ' کاربر · 📈 '
+            . pg_size_exact((int) ($panel['last_usage'] ?? 0)) . "\n"
+            . '   ⌛️ انقضا: ' . ($expires > 0 ? fa_ts($expires) : 'ندارد') . "\n";
+        $buttons[] = btn('⚙️ ' . $username, 'ad:find:pn:' . $pid . ':view:u:' . $tgId, null, 'primary');
+    }
+    if ($pc['all'] > count($rows)) {
+        $text .= SEP . "\n" . '<i>نمایش ' . fa_digits(count($rows)) . ' پنل آخر از '
+            . fa_digits($pc['all']) . '</i>';
+    }
+    $kb = array_chunk($buttons, 2);
+    $kb[] = [btn('« کاربر', 'ad:u:' . $tgId, null, 'danger')];
+    Tg::show($chat, $messageId, $text, $kb);
 }
 
 /* 🔍 جستجوی سفارشات — جستجوی پنل مشتری و جستجوی فاکتور/تراکنش */
@@ -180,7 +319,8 @@ function pg_size_exact(int $bytes): string
 }
 
 /** کارت کامل یک پنل فروخته‌شده برای مدیر */
-function screen_find_panel(int|string $chat, ?int $messageId, int $panelId): void
+/* $backUser > 0: این کارت از کارت یک کاربر باز شده؛ دکمهٔ بازگشت به همان کاربر برمی‌گردد. */
+function screen_find_panel(int|string $chat, ?int $messageId, int $panelId, int $backUser = 0): void
 {
     $canFull = admin_can(console_actor_id(), 'full');
     $panel = DB::one('SELECT * FROM panels WHERE id=?', [$panelId]);
@@ -260,18 +400,23 @@ function screen_find_panel(int|string $chat, ?int $messageId, int $panelId): voi
         $text .= '<i>مبالغ و حذف دائمی پنل در سطح عملیات نمایش داده نمی‌شوند.</i>';
     }
     $id = (int) $panel['id'];
+    $back = $backUser > 0 ? ':u:' . $backUser : '';
     $suspended = (string) $panel['status'] === 'suspended';
     $rows = [
         [btn($suspended ? '🟢 فعال‌سازی پنل' : '⛔ تعلیق پنل', 'ad:find:pn:' . $id
-            . ($suspended ? ':res' : ':sus'), null, $suspended ? 'success' : 'danger')],
-        [btn('➕ افزایش سقف کاربر', 'ad:find:pn:' . $id . ':ulup', null, 'success'),
-         btn('➖ کاهش سقف کاربر', 'ad:find:pn:' . $id . ':uldn', null, 'danger')],
-        [btn('➕ تمدید حجم / تاریخ', 'ad:find:pn:' . $id . ':ext', null, 'success')],
+            . ($suspended ? ':res' : ':sus') . $back, null, $suspended ? 'success' : 'danger')],
+        [btn('➕ افزایش سقف کاربر', 'ad:find:pn:' . $id . ':ulup' . $back, null, 'success'),
+         btn('➖ کاهش سقف کاربر', 'ad:find:pn:' . $id . ':uldn' . $back, null, 'danger')],
+        [btn('➕ تمدید حجم / تاریخ', 'ad:find:pn:' . $id . ':ext' . $back, null, 'success')],
     ];
     if ($canFull) {
-        $rows[] = [btn('🗑 حذف کامل پنل', 'ad:find:pn:' . $id . ':del', null, 'danger')];
+        $rows[] = [btn('🗑 حذف کامل پنل', 'ad:find:pn:' . $id . ':del' . $back, null, 'danger')];
     }
-    $rows[] = [btn('« جستجوی سفارشات', 'ad:find', null, 'danger')];
+    if ($backUser > 0) {
+        $rows[] = [btn('👤 برگشت به کارت کاربر', 'ad:u:' . $backUser, null, 'danger')];
+    } else {
+        $rows[] = [btn('« جستجوی سفارشات', 'ad:find', null, 'danger')];
+    }
     Tg::show($chat, $messageId, $text, $rows);
 }
 
