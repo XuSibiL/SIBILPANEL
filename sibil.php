@@ -21,7 +21,7 @@
 
 declare(strict_types=1);
 
-const PANEL_VERSION = '3.25.0';
+const PANEL_VERSION = '3.25.1';
 const IRAN_OFFSET   = 3.5 * 3600;
 const DAY           = 86400;
 
@@ -9060,6 +9060,19 @@ function panel_delete_own(array $panel): array
                 $note = mb_substr($message, 0, 140);
             }
         }
+    }
+    /* اگر حذف روی سرور پاسارگارد انجام نشده (مثلاً لینک پنل قطع است یا خطای شبکه)،
+       ردیف محلی را پاک نمی‌کنیم. وگرنه پنل و کاربرانش روی سرور می‌ماند و ربات
+       دیگر راهی برای پیدا کردن و حذف آن‌ها ندارد. کاربر بعداً دوباره حذف می‌زند. */
+    if (!$apiOk) {
+        post_report('⚠️ <b>حذف پنل توسط کاربر ناموفق بود</b>' . "\n"
+            . '👤 کاربر <code>' . (int) $panel['tg_id'] . "</code>\n"
+            . '🆔 پنل <code>' . e((string) $panel['panel_username']) . "</code>\n"
+            . '❗️ پنل از ربات پاک نشد؛ علت: ' . e($note), 'panel');
+        return [false, 'حذف انجام نشد. پنل <code>' . e((string) $panel['panel_username'])
+            . '</code> هنوز روی سرور است و از ربات پاک نشد.' . "\n"
+            . 'علت: ' . e($note) . "\n"
+            . 'چند دقیقه بعد دوباره «🗑 حذف پنل» را بزنید.'];
     }
     /* ردیف محلی کامل پاک می‌شود: نه در «پنل‌های من»، نه در بخش مدیریت */
     $panelId = (int) $panel['id'];
